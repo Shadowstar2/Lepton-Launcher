@@ -84,6 +84,9 @@ pub fn apply_modern_theme(ctx: &egui::Context) {
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
     visuals.hyperlink_color = ACCENT_CYAN;
 
+    ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, visuals.clone());
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
@@ -105,6 +108,14 @@ pub fn card_frame() -> egui::Frame {
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(RADIUS_CARD))
         .inner_margin(Margin::same(16))
+}
+
+pub fn modal_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(RADIUS_CARD))
+        .inner_margin(Margin::same(20))
 }
 
 pub fn mod_row_frame() -> egui::Frame {
@@ -208,6 +219,23 @@ pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         .stroke(Stroke::new(1.0_f32, BORDER_BUTTON))
         .corner_radius(CornerRadius::same(RADIUS_CONTROL))
         .min_size(egui::vec2(0.0_f32, 30.0_f32));
+    ui.add(btn)
+}
+
+/// Crisp dark selectable pill button for modal presets and loader toggles.
+pub fn pill_select_button(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+    let fill = if selected {
+        Color32::from_rgb(20, 44, 62)
+    } else {
+        BG_HOVER
+    };
+    let border = if selected { ACCENT_CYAN } else { BORDER_BUTTON };
+    let text_col = if selected { ACCENT_CYAN } else { TEXT_PRIMARY };
+    let btn = egui::Button::new(egui::RichText::new(label).size(12.0).color(text_col))
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+        .min_size(egui::vec2(0.0_f32, 28.0_f32));
     ui.add(btn)
 }
 

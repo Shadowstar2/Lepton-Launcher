@@ -122,6 +122,7 @@ pub struct LeptonApp {
     system_mem: SystemMemoryInfo,
     detected_java_major: Option<u32>,
     logo_texture: Option<TextureHandle>,
+    grass_icon_texture: TextureHandle,
 
     // Navigation & view state
     active_page: ActivePage,
@@ -216,6 +217,7 @@ impl LeptonApp {
             .to_string();
 
         let logo_texture = load_logo_texture(ctx);
+        let grass_icon_texture = load_grass_block_texture(ctx);
         let (tx, rx) = mpsc::channel();
 
         Self {
@@ -230,6 +232,7 @@ impl LeptonApp {
             system_mem,
             detected_java_major,
             logo_texture,
+            grass_icon_texture,
             active_page: ActivePage::Instances,
             mods_tab: ModsSubTab::Installed,
             instance_filter: String::new(),
@@ -1031,10 +1034,11 @@ impl LeptonApp {
                     self.fetch_manifest_if_needed(ctx.clone());
                 }
 
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.instance_filter)
-                        .hint_text("Search instances...")
-                        .desired_width(180.0),
+                theme::styled_text_edit(
+                    ui,
+                    &mut self.instance_filter,
+                    "Search instances...",
+                    185.0,
                 );
             });
         });
@@ -1112,32 +1116,34 @@ impl LeptonApp {
                             theme::instance_card_frame(selected).show(ui, |ui| {
                                 ui.set_min_size(egui::vec2(card_w - 32.0, 134.0));
 
-                                // Icon + title row
+                                // Icon + title row with real texture (Lepton or pixel-art Grass Block)
                                 ui.horizontal(|ui| {
-                                    let emblem = instance_icon_glyph(inst.icon.as_deref());
-                                    theme::pill_frame(
-                                        Color32::from_rgb(28, 34, 48),
-                                        theme::BORDER_SUBTLE,
-                                    )
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(emblem)
-                                                .size(16.0)
-                                                .color(theme::ACCENT_CYAN),
+                                    let use_grass = inst.icon.as_deref() == Some("grass");
+                                    if use_grass {
+                                        ui.add(
+                                            egui::Image::new(&self.grass_icon_texture)
+                                                .fit_to_exact_size(egui::vec2(34.0, 34.0))
+                                                .corner_radius(egui::CornerRadius::same(7)),
                                         );
-                                    });
+                                    } else if let Some(ref tex) = self.logo_texture {
+                                        ui.add(
+                                            egui::Image::new(tex)
+                                                .fit_to_exact_size(egui::vec2(34.0, 34.0))
+                                                .corner_radius(egui::CornerRadius::same(7)),
+                                        );
+                                    }
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 1.0;
                                         ui.label(
                                             RichText::new(&inst.name)
                                                 .size(15.0)
                                                 .strong()
-                                                .color(theme::TEXT_PRIMARY),
+                                                .color(theme::TEXT_BRIGHT),
                                         );
                                         ui.label(
                                             RichText::new(format_last_played(inst.last_played))
                                                 .size(11.0)
-                                                .color(theme::TEXT_DIM),
+                                                .color(theme::TEXT_MUTED),
                                         );
                                     });
                                 });
@@ -1191,13 +1197,7 @@ impl LeptonApp {
                                         launch_id = Some(inst.id.clone());
                                     }
 
-                                    if ui
-                                        .add(
-                                            egui::Button::new("Manage")
-                                                .min_size(egui::vec2(72.0, 32.0)),
-                                        )
-                                        .clicked()
-                                    {
+                                    if theme::secondary_button(ui, "Manage").clicked() {
                                         manage_id = Some(inst.id.clone());
                                     }
 
@@ -1268,168 +1268,312 @@ impl LeptonApp {
         let mut cancel_clicked = false;
         let mut create_now = false;
 
-        egui::Window::new("New Instance")
-            .open(&mut keep_open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .fixed_size(egui::vec2(480.0, 440.0))
-            .show(ctx, |ui| {
-                ui.label(RichText::new("Instance Name").size(12.0).color(theme::TEXT_MUTED));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_instance.name)
-                        .hint_text(format!("Lepton {}", self.new_instance.mc_version))
-                        .desired_width(ui.available_width()),
-                );
+        egui::Window::new(
+            RichText::new("New Instance")
+                .size(15.0)
+                .strong()
+                .color(theme::TEXT_BRIGHT),
+        )
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(false)
+        .frame(theme::modal_frame())
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_size(egui::vec2(500.0, 490.0))
+        .show(ctx, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Instance Name")
+                    .size(12.0)
+                    .color(theme::TEXT_MUTED),
+            );
+            theme::styled_text_edit(
+                ui,
+                &mut self.new_instance.name,
+                &format!("Lepton {}", self.new_instance.mc_version),
+                ui.available_width(),
+            );
 
-                ui.add_space(4.0);
-                ui.label(RichText::new("Icon").size(12.0).color(theme::TEXT_MUTED));
-                ui.horizontal(|ui| {
-                    for icon_key in ["lepton", "bolt", "compass", "cube", "leaf"] {
-                        let selected = self.new_instance.icon == icon_key;
-                        if ui
-                            .selectable_label(
-                                selected,
-                                format!("{} {}", instance_icon_glyph(Some(icon_key)), icon_key),
-                            )
-                            .clicked()
-                        {
-                            self.new_instance.icon = icon_key.to_string();
-                        }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Icon").size(12.0).color(theme::TEXT_MUTED));
+            ui.horizontal(|ui| {
+                for (icon_key, label) in [("lepton", "Lepton"), ("grass", "Grass Block")] {
+                    let selected = self.new_instance.icon == icon_key;
+                    let fill = if selected {
+                        Color32::from_rgb(20, 44, 62)
+                    } else {
+                        theme::BG_HOVER
+                    };
+                    let border = if selected {
+                        theme::ACCENT_CYAN
+                    } else {
+                        theme::BORDER_BUTTON
+                    };
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(146.0, 42.0),
+                        egui::Sense::click(),
+                    );
+                    if resp.clicked() {
+                        self.new_instance.icon = icon_key.to_string();
                     }
-                });
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Minecraft Version").size(12.0).color(theme::TEXT_MUTED));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.checkbox(&mut self.new_instance.show_snapshots, "Snapshots");
-                        ui.checkbox(&mut self.new_instance.show_releases, "Releases");
-                    });
-                });
-
-                // Quick version presets
-                ui.horizontal(|ui| {
-                    for preset in ["1.21.4", "1.20.4", "1.19.4", "1.12.2", "1.8.9"] {
-                        let active = self.new_instance.mc_version == preset;
-                        if ui.selectable_label(active, preset).clicked() {
-                            self.new_instance.mc_version = preset.to_string();
-                        }
+                    let bg = if resp.hovered() && !selected {
+                        theme::BG_BTN_HOVER
+                    } else {
+                        fill
+                    };
+                    ui.painter().rect(
+                        rect,
+                        egui::CornerRadius::same(theme::RADIUS_CONTROL),
+                        bg,
+                        egui::Stroke::new(1.0_f32, border),
+                        egui::StrokeKind::Inside,
+                    );
+                    let img_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + 8.0, rect.center().y - 13.0),
+                        egui::vec2(26.0, 26.0),
+                    );
+                    if icon_key == "grass" {
+                        ui.put(
+                            img_rect,
+                            egui::Image::new(&self.grass_icon_texture)
+                                .fit_to_exact_size(egui::vec2(26.0, 26.0))
+                                .corner_radius(egui::CornerRadius::same(5)),
+                        );
+                    } else if let Some(ref tex) = self.logo_texture {
+                        ui.put(
+                            img_rect,
+                            egui::Image::new(tex)
+                                .fit_to_exact_size(egui::vec2(26.0, 26.0))
+                                .corner_radius(egui::CornerRadius::same(5)),
+                        );
                     }
-                });
-
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_instance.version_search)
-                        .hint_text("Search versions (e.g. 1.8.9, 1.21)...")
-                        .desired_width(ui.available_width()),
-                );
-
-                // Scrollable manifest version list
-                egui::Frame::new()
-                    .fill(theme::BG_INPUT)
-                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
-                    .inner_margin(egui::Margin::same(6))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(130.0)
-                            .show(ui, |ui| {
-                                if self.manifest_loading {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label("Loading Mojang version manifest...");
-                                    });
-                                } else {
-                                    let q = self.new_instance.version_search.trim().to_ascii_lowercase();
-                                    let mut shown = 0usize;
-                                    for v in &self.manifest_versions {
-                                        let is_rel = v.version_type == "release";
-                                        let is_snap = v.version_type == "snapshot";
-                                        if (is_rel && !self.new_instance.show_releases)
-                                            || (is_snap && !self.new_instance.show_snapshots)
-                                            || (!is_rel && !is_snap)
-                                        {
-                                            continue;
-                                        }
-                                        if !q.is_empty() && !v.id.to_ascii_lowercase().contains(&q) {
-                                            continue;
-                                        }
-                                        let selected = self.new_instance.mc_version == v.id;
-                                        if ui
-                                            .selectable_label(
-                                                selected,
-                                                format!("{}  ({})", v.id, v.version_type),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.new_instance.mc_version = v.id.clone();
-                                        }
-                                        shown += 1;
-                                        if shown >= 80 {
-                                            break;
-                                        }
-                                    }
-                                    if shown == 0 {
-                                        ui.label(
-                                            RichText::new("No matching versions loaded (presets above always work).")
-                                                .size(11.5)
-                                                .color(theme::TEXT_DIM),
-                                        );
-                                    }
-                                }
-                            });
-                    });
-
-                // Auto loader routing
-                let recommended = ModLoader::recommended_for_mc_version(&self.new_instance.mc_version);
-                let effective_loader = self.new_instance.loader_override.unwrap_or(recommended);
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Loader:").size(12.0).color(theme::TEXT_MUTED));
-                    if ui
-                        .selectable_label(
-                            self.new_instance.loader_override.is_none(),
-                            format!("Auto ({})", recommended.display_name()),
-                        )
-                        .clicked()
-                    {
-                        self.new_instance.loader_override = None;
-                    }
-                    if ui
-                        .selectable_label(
-                            self.new_instance.loader_override == Some(ModLoader::Vanilla),
-                            "Vanilla",
-                        )
-                        .clicked()
-                    {
-                        self.new_instance.loader_override = Some(ModLoader::Vanilla);
-                    }
-                });
-
-                if effective_loader != ModLoader::Vanilla {
-                    ui.checkbox(
-                        &mut self.new_instance.auto_opt_stack,
-                        "Auto-install curated optimization stack on launch",
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 44.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        egui::FontId::proportional(13.0),
+                        if selected {
+                            theme::TEXT_BRIGHT
+                        } else {
+                            theme::TEXT_PRIMARY
+                        },
                     );
                 }
+            });
 
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let create_btn = egui::Button::new(
-                        RichText::new("Create Instance")
-                            .strong()
-                            .color(Color32::from_rgb(10, 14, 20)),
-                    )
-                    .fill(theme::ACCENT_CYAN)
-                    .min_size(egui::vec2(140.0, 34.0));
-                    if ui.add(create_btn).clicked() {
-                        create_now = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel_clicked = true;
-                    }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Minecraft Version")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    theme::toggle_switch(
+                        ui,
+                        &mut self.new_instance.show_snapshots,
+                        theme::ACCENT_VIOLET,
+                    );
+                    ui.label(
+                        RichText::new("Snapshots")
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    theme::toggle_switch(
+                        ui,
+                        &mut self.new_instance.show_releases,
+                        theme::ACCENT_CYAN,
+                    );
+                    ui.label(
+                        RichText::new("Releases")
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
                 });
             });
+
+            // Quick version presets
+            ui.horizontal(|ui| {
+                for preset in ["1.21.4", "1.20.4", "1.19.4", "1.12.2", "1.8.9"] {
+                    let active = self.new_instance.mc_version == preset;
+                    if theme::pill_select_button(ui, active, preset).clicked() {
+                        self.new_instance.mc_version = preset.to_string();
+                    }
+                }
+            });
+
+            theme::styled_text_edit(
+                ui,
+                &mut self.new_instance.version_search,
+                "Search versions (e.g. 1.8.9, 1.21)...",
+                ui.available_width(),
+            );
+
+            // Full-width high-contrast scrollable version picker
+            let list_width = ui.available_width();
+            egui::Frame::new()
+                .fill(theme::BG_INPUT)
+                .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width((list_width - 12.0).max(200.0));
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            if self.manifest_loading {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("Loading Mojang version manifest...")
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                });
+                            } else {
+                                let q = self
+                                    .new_instance
+                                    .version_search
+                                    .trim()
+                                    .to_ascii_lowercase();
+                                let row_w = ui.available_width();
+                                let mut shown = 0usize;
+                                for v in &self.manifest_versions {
+                                    let is_rel = v.version_type == "release";
+                                    let is_snap = v.version_type == "snapshot";
+                                    if (is_rel && !self.new_instance.show_releases)
+                                        || (is_snap && !self.new_instance.show_snapshots)
+                                        || (!is_rel && !is_snap)
+                                    {
+                                        continue;
+                                    }
+                                    if !q.is_empty() && !v.id.to_ascii_lowercase().contains(&q) {
+                                        continue;
+                                    }
+                                    let selected = self.new_instance.mc_version == v.id;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(row_w, 26.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if resp.clicked() {
+                                        self.new_instance.mc_version = v.id.clone();
+                                    }
+                                    let bg = if selected {
+                                        Color32::from_rgb(20, 46, 66)
+                                    } else if resp.hovered() {
+                                        Color32::from_rgb(30, 41, 59) // #1E293B
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    let border = if selected {
+                                        egui::Stroke::new(1.0_f32, theme::ACCENT_CYAN)
+                                    } else {
+                                        egui::Stroke::NONE
+                                    };
+                                    ui.painter().rect(
+                                        rect,
+                                        egui::CornerRadius::same(6),
+                                        bg,
+                                        border,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(rect.left() + 10.0, rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        &v.id,
+                                        egui::FontId::monospace(12.5),
+                                        if selected {
+                                            theme::ACCENT_CYAN
+                                        } else {
+                                            theme::TEXT_PRIMARY
+                                        },
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(rect.right() - 10.0, rect.center().y),
+                                        egui::Align2::RIGHT_CENTER,
+                                        &v.version_type,
+                                        egui::FontId::proportional(11.0),
+                                        theme::TEXT_MUTED,
+                                    );
+                                    shown += 1;
+                                    if shown >= 80 {
+                                        break;
+                                    }
+                                }
+                                if shown == 0 {
+                                    ui.label(
+                                        RichText::new(
+                                            "No matching versions loaded (presets above always work).",
+                                        )
+                                        .size(11.5)
+                                        .color(theme::TEXT_MUTED),
+                                    );
+                                }
+                            }
+                        });
+                });
+
+            // Auto loader routing
+            let recommended =
+                ModLoader::recommended_for_mc_version(&self.new_instance.mc_version);
+            let effective_loader = self.new_instance.loader_override.unwrap_or(recommended);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Loader:").size(12.0).color(theme::TEXT_MUTED));
+                if theme::pill_select_button(
+                    ui,
+                    self.new_instance.loader_override.is_none(),
+                    &format!("Auto ({})", recommended.display_name()),
+                )
+                .clicked()
+                {
+                    self.new_instance.loader_override = None;
+                }
+                if theme::pill_select_button(
+                    ui,
+                    self.new_instance.loader_override == Some(ModLoader::Vanilla),
+                    "Vanilla",
+                )
+                .clicked()
+                {
+                    self.new_instance.loader_override = Some(ModLoader::Vanilla);
+                }
+            });
+
+            if effective_loader != ModLoader::Vanilla {
+                ui.horizontal(|ui| {
+                    theme::toggle_switch(
+                        ui,
+                        &mut self.new_instance.auto_opt_stack,
+                        theme::ACCENT_CYAN,
+                    );
+                    ui.label(
+                        RichText::new("Auto-install curated optimization stack on launch")
+                            .size(12.0)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let create_btn = egui::Button::new(
+                    RichText::new("Create Instance")
+                        .strong()
+                        .color(Color32::from_rgb(10, 14, 20)),
+                )
+                .fill(theme::ACCENT_CYAN)
+                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                .min_size(egui::vec2(142.0, 34.0));
+                if ui.add(create_btn).clicked() {
+                    create_now = true;
+                }
+                if theme::secondary_button(ui, "Cancel").clicked() {
+                    cancel_clicked = true;
+                }
+            });
+        });
 
         self.new_instance.open = keep_open && !cancel_clicked;
         if create_now {
@@ -2265,14 +2409,48 @@ fn load_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
     Some(ctx.load_texture("lepton_logo", color_image, TextureOptions::LINEAR))
 }
 
-fn instance_icon_glyph(key: Option<&str>) -> &'static str {
-    match key.unwrap_or("lepton") {
-        "bolt" => "⚡",
-        "compass" => "◎",
-        "cube" => "◆",
-        "leaf" => "✦",
-        _ => "◈",
+/// Procedurally generates a crisp 16x16 pixel-art Minecraft-style Grass Block texture.
+fn load_grass_block_texture(ctx: &egui::Context) -> TextureHandle {
+    let mut pixels = vec![Color32::TRANSPARENT; 16 * 16];
+    let grass_palette = [
+        Color32::from_rgb(94, 157, 52),
+        Color32::from_rgb(108, 174, 59),
+        Color32::from_rgb(80, 138, 44),
+        Color32::from_rgb(122, 188, 70),
+    ];
+    let dirt_palette = [
+        Color32::from_rgb(121, 85, 58),
+        Color32::from_rgb(108, 75, 50),
+        Color32::from_rgb(134, 96, 67),
+        Color32::from_rgb(94, 65, 43),
+    ];
+    // Classic stepped grass overhang profile across 16 columns.
+    let fringe_depth: [usize; 16] = [4, 5, 4, 3, 4, 6, 5, 4, 3, 4, 5, 6, 4, 3, 5, 4];
+
+    for y in 0..16usize {
+        for x in 0..16usize {
+            let hash = (x.wrapping_mul(37) ^ y.wrapping_mul(17) ^ (x + y).wrapping_mul(13)) % 4;
+            let color = if y < fringe_depth[x] {
+                if y == 0 {
+                    grass_palette[3]
+                } else {
+                    grass_palette[hash]
+                }
+            } else if y == fringe_depth[x] && (x + y) % 2 == 0 {
+                // Subtle shadow pixel directly beneath grass overhang.
+                dirt_palette[3]
+            } else {
+                dirt_palette[hash]
+            };
+            pixels[y * 16 + x] = color;
+        }
     }
+
+    let image = egui::ColorImage {
+        size: [16, 16],
+        pixels,
+    };
+    ctx.load_texture("mc_grass_block_icon", image, TextureOptions::NEAREST)
 }
 
 fn format_last_played(ts: Option<u64>) -> String {
