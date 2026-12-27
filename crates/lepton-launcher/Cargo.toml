@@ -19,6 +19,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 open.workspace = true
+rfd.workspace = true
 uuid.workspace = true
 image.workspace = true
 

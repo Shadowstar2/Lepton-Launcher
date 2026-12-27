@@ -3,6 +3,7 @@ pub mod fabric;
 pub mod handoff;
 pub mod instance;
 pub mod jvm;
+pub mod local_import;
 pub mod modrinth;
 pub mod mojang;
 pub mod paths;

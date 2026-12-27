@@ -9,9 +9,9 @@ const SEARCH_DEBOUNCE_MS: u64 = 300;
 
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions, ViewportCommand};
 use lepton_abi::{
-    resolve_msa_client_id, AccountSession, AuthMode, InstalledModEntry, InstanceConfig,
-    LauncherConfig, LeptonError, ModLoader, ModSearchHit, SystemMemoryInfo, VersionSummary,
-    DAEMON_MEMORY_BUDGET_MB, TOTAL_MEMORY_BUDGET_MB,
+    resolve_msa_client_id, AccountSession, AuthMode, ContentKind, InstalledModEntry,
+    InstanceConfig, LauncherConfig, LeptonError, ModLoader, ModSearchHit, SystemMemoryInfo,
+    VersionSummary, DAEMON_MEMORY_BUDGET_MB, TOTAL_MEMORY_BUDGET_MB,
 };
 use lepton_core::auth::{offline_session, offline_uuid, AuthClient, DeviceCodeResponse};
 use lepton_core::handoff::spawn_and_handoff;
@@ -24,6 +24,7 @@ use lepton_core::jvm::{
     recommended_heap_mb, resolve_java_executable, validate_danger_zone, RAM_SLIDER_MAX_MB,
     RAM_SLIDER_MIN_MB, RAM_SLIDER_STEP_MB,
 };
+use lepton_core::local_import::{import_local_content_detailed, LocalImportSummary};
 use lepton_core::modrinth::{
     delete_installed_mod, delete_installed_resource_pack, delete_installed_shader,
     filename_matches_slug, list_installed_mods, list_installed_resource_packs,
@@ -51,23 +52,6 @@ enum ActivePage {
 enum ModsSubTab {
     Installed,
     Browse,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ContentKind {
-    Mod,
-    Shader,
-    ResourcePack,
-}
-
-impl ContentKind {
-    fn title(&self) -> &'static str {
-        match self {
-            ContentKind::Mod => "Mod",
-            ContentKind::Shader => "Shader",
-            ContentKind::ResourcePack => "Resource Pack",
-        }
-    }
 }
 
 struct ConfirmUninstall {
@@ -102,6 +86,10 @@ enum WorkerEvent {
         message: String,
     },
     ResourcePackInstallFailed(String),
+    LocalImportFinished {
+        kind: ContentKind,
+        summary: Result<LocalImportSummary, String>,
+    },
     ModIconLoaded {
         url: String,
         rgba: Vec<u8>,
@@ -490,6 +478,9 @@ impl LeptonApp {
                     self.mod_notice = Some((err.clone(), theme::ERR_RED));
                     self.status_line = format!("Resource pack install failed: {err}");
                 }
+                WorkerEvent::LocalImportFinished { kind, summary } => {
+                    self.apply_import_result(kind, summary);
+                }
                 WorkerEvent::ModIconLoaded {
                     url,
                     rgba,
@@ -659,6 +650,186 @@ impl LeptonApp {
             }
             ctx.request_repaint();
         });
+    }
+
+    fn apply_import_result(
+        &mut self,
+        kind: ContentKind,
+        result: Result<LocalImportSummary, String>,
+    ) {
+        self.reload_installed_mods();
+        match result {
+            Ok(summary) => {
+                let mut parts = Vec::new();
+                if !summary.imported.is_empty() {
+                    if summary.imported.len() == 1 {
+                        parts.push(format!("Imported {}", summary.imported[0]));
+                    } else {
+                        parts.push(format!(
+                            "Imported {} {}",
+                            summary.imported.len(),
+                            kind.plural_title().to_lowercase()
+                        ));
+                    }
+                }
+                if !summary.skipped_duplicates.is_empty() {
+                    parts.push(format!(
+                        "Skipped duplicate(s): {}",
+                        summary.skipped_duplicates.join(", ")
+                    ));
+                }
+                if !summary.rejected.is_empty() {
+                    parts.push(summary.rejected.join(" | "));
+                }
+                let message = if parts.is_empty() {
+                    "No files imported.".to_string()
+                } else {
+                    parts.join(" · ")
+                };
+                let color = if !summary.rejected.is_empty() && summary.imported.is_empty() {
+                    theme::ERR_RED
+                } else if !summary.rejected.is_empty() || !summary.skipped_duplicates.is_empty() {
+                    theme::WARN_AMBER
+                } else {
+                    theme::OK_GREEN
+                };
+                self.mod_notice = Some((message.clone(), color));
+                self.status_line = message;
+            }
+            Err(err) => {
+                self.mod_notice = Some((err.clone(), theme::ERR_RED));
+                self.status_line = format!("Import failed: {err}");
+            }
+        }
+    }
+
+    fn open_local_import_dialog(&mut self, ctx: egui::Context, kind: ContentKind) {
+        let Some(inst) = self.active_instance().cloned() else {
+            return;
+        };
+        let game_dir = PathBuf::from(&inst.game_dir);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let ext = kind.allowed_extension();
+            let filter_label = format!("{} (*.{ext})", kind.plural_title());
+            let picked = rfd::FileDialog::new()
+                .set_title(format!("Import {}", kind.plural_title()))
+                .add_filter(&filter_label, &[ext])
+                .pick_files();
+            if let Some(paths) = picked {
+                if !paths.is_empty() {
+                    let res = import_local_content_detailed(&game_dir, kind, &paths, false)
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(WorkerEvent::LocalImportFinished { kind, summary: res });
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn active_drop_target_kind(&self) -> Option<ContentKind> {
+        let inst = self.active_instance()?;
+        match self.active_page {
+            ActivePage::Mods => Some(ContentKind::Mod),
+            ActivePage::Shaders if inst.allow_shaders => Some(ContentKind::Shader),
+            ActivePage::ResourcePacks => Some(ContentKind::ResourcePack),
+            _ => None,
+        }
+    }
+
+    fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
+        let Some(kind) = self.active_drop_target_kind() else {
+            return;
+        };
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+
+        if hovering {
+            let screen = ctx.screen_rect();
+            let overlay_rect = screen.shrink(16.0);
+            egui::Area::new(egui::Id::new("lepton_drop_overlay"))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .fixed_pos(overlay_rect.min)
+                .show(ctx, |ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(overlay_rect.size(), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        rect,
+                        egui::CornerRadius::same(theme::RADIUS_CARD),
+                        Color32::from_rgba_unmultiplied(15, 23, 36, 205),
+                    );
+                    // Subtle dashed #38BDF8 border around the drop zone.
+                    let stroke = egui::Stroke::new(2.0_f32, theme::ACCENT_CYAN);
+                    let dash = 12.0_f32;
+                    let gap = 8.0_f32;
+                    let mut x = rect.left() + 12.0;
+                    while x < rect.right() - 12.0 {
+                        let x2 = (x + dash).min(rect.right() - 12.0);
+                        ui.painter().line_segment(
+                            [egui::pos2(x, rect.top() + 2.0), egui::pos2(x2, rect.top() + 2.0)],
+                            stroke,
+                        );
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(x, rect.bottom() - 2.0),
+                                egui::pos2(x2, rect.bottom() - 2.0),
+                            ],
+                            stroke,
+                        );
+                        x += dash + gap;
+                    }
+                    let mut y = rect.top() + 12.0;
+                    while y < rect.bottom() - 12.0 {
+                        let y2 = (y + dash).min(rect.bottom() - 12.0);
+                        ui.painter().line_segment(
+                            [egui::pos2(rect.left() + 2.0, y), egui::pos2(rect.left() + 2.0, y2)],
+                            stroke,
+                        );
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(rect.right() - 2.0, y),
+                                egui::pos2(rect.right() - 2.0, y2),
+                            ],
+                            stroke,
+                        );
+                        y += dash + gap;
+                    }
+                    ui.painter().text(
+                        rect.center() - egui::vec2(0.0, 10.0),
+                        egui::Align2::CENTER_CENTER,
+                        format!(
+                            "Drop .{} files to import into {}",
+                            kind.allowed_extension(),
+                            kind.plural_title()
+                        ),
+                        egui::FontId::proportional(19.0),
+                        theme::TEXT_BRIGHT,
+                    );
+                    ui.painter().text(
+                        rect.center() + egui::vec2(0.0, 18.0),
+                        egui::Align2::CENTER_CENTER,
+                        format!("Copies into active instance's {}/ folder", kind.subdir()),
+                        egui::FontId::proportional(12.5),
+                        theme::ACCENT_CYAN,
+                    );
+                });
+        }
+
+        if !dropped.is_empty() {
+            if let Some(inst) = self.active_instance().cloned() {
+                let game_dir = PathBuf::from(&inst.game_dir);
+                let result = import_local_content_detailed(&game_dir, kind, &dropped, false)
+                    .map_err(|e| e.to_string());
+                self.apply_import_result(kind, result);
+            }
+        }
     }
 
     fn run_resource_pack_search(&mut self, ctx: egui::Context) {
@@ -2251,6 +2422,9 @@ impl LeptonApp {
                 if theme::secondary_button(ui, "Refresh").clicked() {
                     self.reload_installed_mods();
                 }
+                if theme::secondary_button(ui, "+ Import File").clicked() {
+                    self.open_local_import_dialog(ctx.clone(), ContentKind::Shader);
+                }
             });
         });
 
@@ -2606,6 +2780,10 @@ impl LeptonApp {
                 .clicked()
             {
                 self.install_optimization_stack(ctx.clone());
+            }
+
+            if theme::secondary_button(ui, "+ Import File").clicked() {
+                self.open_local_import_dialog(ctx.clone(), ContentKind::Mod);
             }
 
             if theme::secondary_button(ui, "Refresh").clicked() {
@@ -3424,6 +3602,9 @@ impl LeptonApp {
                             self.run_resource_pack_search(ctx.clone());
                         }
                     }
+                    if theme::secondary_button(ui, "+ Import File").clicked() {
+                        self.open_local_import_dialog(ctx.clone(), ContentKind::ResourcePack);
+                    }
                     if theme::secondary_button(ui, "Refresh").clicked() {
                         self.reload_installed_mods();
                     }
@@ -3849,6 +4030,7 @@ impl eframe::App for LeptonApp {
         self.render_sidebar(ctx);
         self.render_new_instance_modal(ctx);
         self.render_uninstall_modal(ctx);
+        self.handle_drag_and_drop(ctx);
 
         // Subtle status bar along the bottom of the main workspace
         egui::TopBottomPanel::bottom("main_status_bar")

@@ -196,6 +196,48 @@ pub struct InstalledModEntry {
     pub path: String,
 }
 
+/// Content type managed per instance (shared across uninstall, local import, and UI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentKind {
+    Mod,
+    Shader,
+    ResourcePack,
+}
+
+impl ContentKind {
+    pub fn title(&self) -> &'static str {
+        match self {
+            ContentKind::Mod => "Mod",
+            ContentKind::Shader => "Shader",
+            ContentKind::ResourcePack => "Resource Pack",
+        }
+    }
+
+    pub fn plural_title(&self) -> &'static str {
+        match self {
+            ContentKind::Mod => "Mods",
+            ContentKind::Shader => "Shaders",
+            ContentKind::ResourcePack => "Resource Packs",
+        }
+    }
+
+    pub fn subdir(&self) -> &'static str {
+        match self {
+            ContentKind::Mod => "mods",
+            ContentKind::Shader => "shaderpacks",
+            ContentKind::ResourcePack => "resourcepacks",
+        }
+    }
+
+    pub fn allowed_extension(&self) -> &'static str {
+        match self {
+            ContentKind::Mod => "jar",
+            ContentKind::Shader | ContentKind::ResourcePack => "zip",
+        }
+    }
+}
+
 /// Prism-style metadata persisted per instance (`instance.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstanceConfig {
