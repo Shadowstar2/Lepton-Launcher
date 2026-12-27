@@ -8,9 +8,9 @@ use sysinfo::System;
 
 use crate::mojang::{evaluate_rules, ArgumentItem, ArgumentValue, MojangArguments};
 
-/// Soft default max heap (MB) targeting < 1 GB total launcher + game RSS on low-end systems.
-/// Users can freely raise allocation via the global or per-instance RAM sliders (no hard cap).
-pub const SAFE_LOW_RAM_MAX_HEAP_MB: u64 = 768;
+/// Default max heap (MB) tuned for lightweight play with headroom for modern Fabric.
+/// Users can freely adjust allocation from 512–16384 MB (no hard cap).
+pub const SAFE_LOW_RAM_MAX_HEAP_MB: u64 = 1536;
 pub const SAFE_LOW_RAM_MIN_HEAP_MB: u64 = 256;
 
 /// UI RAM slider bounds and increment step (MB).
@@ -33,11 +33,12 @@ pub fn detect_system_memory() -> SystemMemoryInfo {
     }
 }
 
-/// Calculates a conservative default `(min_heap_mb, max_heap_mb)` staying inside the
-/// 1 GB total budget where feasible.
+/// Calculates a balanced default `(min_heap_mb, max_heap_mb)` defaulting to `1536 MB` (1.5 GB)
+/// on systems with `>= 4 GB` RAM, scaling down in 256 MB steps on very low-RAM machines.
 pub fn recommended_heap_mb(total_ram_mb: u64) -> (u64, u64) {
-    let capped_max = ((total_ram_mb as f64) * 0.5).floor() as u64;
-    let max_mb = capped_max.clamp(384, SAFE_LOW_RAM_MAX_HEAP_MB);
+    let half_mb = ((total_ram_mb as f64) * 0.5).floor() as u64;
+    let stepped = (half_mb / RAM_SLIDER_STEP_MB) * RAM_SLIDER_STEP_MB;
+    let max_mb = stepped.clamp(RAM_SLIDER_MIN_MB, SAFE_LOW_RAM_MAX_HEAP_MB);
     let min_mb = (max_mb / 2).clamp(SAFE_LOW_RAM_MIN_HEAP_MB, max_mb);
     (min_mb, max_mb)
 }
@@ -463,12 +464,14 @@ mod tests {
     }
 
     #[test]
-    fn safe_defaults_select_low_ram_g1_under_1gb() {
+    fn safe_defaults_select_low_ram_g1_at_1536_mb() {
         let dz = DangerZoneConfig::default();
         let settings = build_jvm_settings(&dz, 21, 8192).unwrap();
-        assert!(settings.max_heap_mb <= SAFE_LOW_RAM_MAX_HEAP_MB);
+        assert_eq!(settings.max_heap_mb, 1536);
+        assert_eq!(settings.min_heap_mb, 768);
         assert_eq!(settings.gc_profile, GcProfile::LowRamG1);
         assert!(settings.args.iter().any(|a| a == "-XX:+UseG1GC"));
+        assert_eq!(recommended_heap_mb(2048), (512, 1024));
     }
 
     #[test]

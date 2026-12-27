@@ -2660,7 +2660,7 @@ impl LeptonApp {
             }
         });
 
-        // Global RAM Slider (soft <1 GB default, no hard 1024 MB cap)
+        // Global RAM Slider (1536 MB default, no hard 1024 MB cap)
         theme::card_frame().show(ui, |ui| {
             let (_, rec_max) = recommended_heap_mb(self.system_mem.total_mb);
             let mut global_mb = self.config.global_ram_mb.unwrap_or(rec_max);
@@ -2675,7 +2675,7 @@ impl LeptonApp {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.config.global_ram_mb.is_some()
-                        && theme::secondary_button(ui, "Reset to <1 GB Default").clicked()
+                        && theme::secondary_button(ui, "Reset to Default").clicked()
                     {
                         self.config.global_ram_mb = None;
                         let _ = save_config(&self.paths, &self.config);
@@ -2686,7 +2686,7 @@ impl LeptonApp {
 
             ui.label(
                 RichText::new(
-                    "Defaults stay under 1 GB for lightweight play. Slide freely up to 16 GB for heavy modpacks or shaders (no hard cap).",
+                    "Defaults to 1536 MB (1.5 GB) with 1024 MB easily selectable. Slide freely up to 16 GB for heavy modpacks or shaders (no hard cap).",
                 )
                 .size(12.0)
                 .color(theme::TEXT_MUTED),
@@ -2703,7 +2703,7 @@ impl LeptonApp {
                     let _ = save_config(&self.paths, &self.config);
                 }
                 let gb_label = if self.config.global_ram_mb.is_none() {
-                    format!("{global_mb} MB (soft <1 GB default)")
+                    format!("{global_mb} MB (default)")
                 } else {
                     format!("{global_mb} MB ({:.2} GB)", global_mb as f64 / 1024.0)
                 };
@@ -2745,7 +2745,7 @@ impl LeptonApp {
 
                     ui.label(RichText::new("Recommended Heap").color(theme::TEXT_MUTED));
                     ui.label(format!(
-                        "-Xms{rec_min}M -Xmx{rec_max}M (keeps stack < {TOTAL_MEMORY_BUDGET_MB} MB)"
+                        "-Xms{rec_min}M -Xmx{rec_max}M (1.5 GB default; no hard cap)"
                     ));
                     ui.end_row();
 
