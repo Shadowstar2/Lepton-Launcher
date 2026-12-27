@@ -1,0 +1,55 @@
+package net.lepton.ui.mixin;
+
+import net.lepton.ui.hud.LeptonHudRenderer;
+import net.lepton.ui.hud.LeptonHudScreen;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.hud.InGameHud;
+import net.minecraft.client.render.RenderTickCounter;
+import org.lwjgl.glfw.GLFW;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+/**
+ * Renders enabled Lepton QoL HUD modules and polls edge-triggered Right Shift
+ * to open {@link LeptonHudScreen} without extra dependencies or keybind conflicts.
+ */
+@Mixin(InGameHud.class)
+public abstract class InGameHudMixin {
+    @Unique
+    private boolean lepton$wasRightShiftDown = false;
+
+    @Inject(method = "render", at = @At("TAIL"))
+    private void lepton$renderHudAndPollMenu(
+            DrawContext ctx,
+            RenderTickCounter tickCounter,
+            CallbackInfo ci
+    ) {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (mc == null || mc.getWindow() == null) {
+            return;
+        }
+
+        boolean rshiftDown = false;
+        try {
+            long handle = mc.getWindow().getHandle();
+            rshiftDown = GLFW.glfwGetKey(handle, GLFW.GLFW_KEY_RIGHT_SHIFT) == GLFW.GLFW_PRESS;
+        } catch (Throwable ignored) {
+        }
+
+        boolean rshiftPressed = rshiftDown && !this.lepton$wasRightShiftDown;
+        this.lepton$wasRightShiftDown = rshiftDown;
+
+        if (rshiftPressed && mc.currentScreen == null && mc.player != null) {
+            mc.setScreen(new LeptonHudScreen());
+            return;
+        }
+
+        if (mc.currentScreen == null && mc.player != null && !mc.options.hudHidden) {
+            LeptonHudRenderer.renderAll(ctx, mc, false);
+        }
+    }
+}
