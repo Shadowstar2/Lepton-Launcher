@@ -169,8 +169,25 @@ fn launch_and_supervise(spec: &LaunchSpec, daemon_pid: u32) -> Result<CrashRepor
 
     let started_at = now_unix_secs();
     let session_log_path = logs_dir.join("latest-session.log");
-    let log_file = File::create(&session_log_path)
+    let mut log_file = File::create(&session_log_path)
         .map_err(|e| format!("Failed to create session log: {e}"))?;
+    let heap_summary: Vec<&str> = spec
+        .jvm_args
+        .iter()
+        .filter(|a| a.starts_with("-Xms") || a.starts_with("-Xmx"))
+        .map(String::as_str)
+        .collect();
+    let _ = writeln!(
+        log_file,
+        "[LEPTON] Launching '{}' | java={} | heap={}",
+        spec.instance_name,
+        spec.java_executable,
+        if heap_summary.is_empty() {
+            "(default)".to_string()
+        } else {
+            heap_summary.join(" ")
+        }
+    );
     let log_writer = Arc::new(Mutex::new(log_file));
     let tail_buf = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(MAX_TAIL_LINES)));
 

@@ -153,6 +153,16 @@ impl LeptonPaths {
         self.runtime_dir.join("lepton-ui.jar")
     }
 
+    /// Returns the directory holding the user's saved skin `.png` library and `skins.json`.
+    pub fn skins_dir(&self) -> PathBuf {
+        self.data_dir.join("skins")
+    }
+
+    /// Returns the path to the saved skins manifest (`<data_dir>/skins/skins.json`).
+    pub fn skins_manifest_path(&self) -> PathBuf {
+        self.skins_dir().join("skins.json")
+    }
+
     /// Returns the root folder for a named instance ID.
     pub fn instance_dir(&self, instance_id: &str) -> PathBuf {
         self.instances_dir.join(instance_id)

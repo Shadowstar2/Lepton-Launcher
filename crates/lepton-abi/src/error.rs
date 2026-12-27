@@ -7,7 +7,7 @@ pub type Result<T> = std::result::Result<T, LeptonError>;
 pub enum LeptonError {
     #[error(
         "Mojang AppID allowlist review is still pending (HTTP 403 from login_with_xbox). \
-         Use Developer Mode in the bottom-right corner to test offline launches while approval completes."
+         Use Offline Mode in the bottom-left sidebar to test offline launches while approval completes."
     )]
     MojangAllowlistPending,
 

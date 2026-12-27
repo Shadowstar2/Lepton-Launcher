@@ -20,9 +20,10 @@ use lepton_core::instance::{
     load_or_create_default_instance, prepare_full_boot_spec, save_config, save_instance,
 };
 use lepton_core::jvm::{
-    build_jvm_settings, detect_system_memory, probe_java_version, ram_advisory_warnings,
-    recommended_heap_mb, resolve_java_executable, validate_danger_zone, RAM_SLIDER_MAX_MB,
-    RAM_SLIDER_MIN_MB, RAM_SLIDER_STEP_MB,
+    build_jvm_settings_with_overrides, detect_system_memory, probe_java_version,
+    ram_advisory_warnings, recommended_heap_mb, resolve_effective_heap_mb,
+    resolve_java_executable, validate_danger_zone, RAM_SLIDER_MAX_MB, RAM_SLIDER_MIN_MB,
+    RAM_SLIDER_STEP_MB,
 };
 use lepton_core::local_import::{import_local_content_detailed, LocalImportSummary};
 use lepton_core::modrinth::{
@@ -33,7 +34,10 @@ use lepton_core::modrinth::{
 };
 use lepton_core::mojang::MojangClient;
 use lepton_core::paths::LeptonPaths;
-use lepton_core::skins::{fetch_active_skin, upload_skin, ActiveSkinInfo, SkinVariant};
+use lepton_core::skins::{
+    add_saved_skin, fetch_active_skin, list_saved_skins, remove_saved_skin, saved_skin_path,
+    set_skin_variant, upload_skin, ActiveSkinInfo, SavedSkinEntry, SkinVariant,
+};
 use lepton_core::token_store::PlatformTokenStore;
 use tokio::runtime::Runtime;
 
@@ -46,6 +50,7 @@ enum ActivePage {
     Mods,
     Shaders,
     ResourcePacks,
+    Skins,
     Settings,
 }
 
@@ -62,6 +67,14 @@ struct ConfirmUninstall {
     game_dir: PathBuf,
     #[allow(dead_code)]
     project_id: Option<String>,
+}
+
+struct SavedSkinPreview {
+    raw_rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    sheet_tex: TextureHandle,
+    front_tex: Option<TextureHandle>,
 }
 
 enum WorkerEvent {
@@ -195,6 +208,7 @@ pub struct LeptonApp {
     focus_mod_search: bool,
     installing_slugs: HashSet<String>,
     confirm_uninstall: Option<ConfirmUninstall>,
+    confirm_remove_skin: Option<(String, String)>,
     mod_icons: HashMap<String, Option<TextureHandle>>,
     mod_icon_order: VecDeque<String>,
     mod_icons_pending: HashSet<String>,
@@ -243,8 +257,12 @@ pub struct LeptonApp {
 
     // Skin management state
     active_skin_variant: SkinVariant,
-    selected_skin_path: Option<PathBuf>,
+    saved_skins: Vec<SavedSkinEntry>,
+    selected_skin_id: Option<String>,
+    saved_skin_previews: HashMap<String, SavedSkinPreview>,
+    skin_raw_rgba: Option<(Vec<u8>, u32, u32)>,
     skin_preview_texture: Option<TextureHandle>,
+    skin_character_texture: Option<TextureHandle>,
     skin_busy: bool,
     skin_status: Option<(String, Color32)>,
 }
@@ -303,6 +321,30 @@ impl LeptonApp {
             .unwrap_or(default_max)
             .to_string();
 
+        let saved_skins = list_saved_skins(&paths.skins_dir()).unwrap_or_default();
+        let selected_skin_id = saved_skins.first().map(|s| s.id.clone());
+        let active_skin_variant = saved_skins
+            .first()
+            .map(|s| s.variant)
+            .unwrap_or(SkinVariant::Classic);
+        let mut saved_skin_previews = HashMap::new();
+        for entry in &saved_skins {
+            if let Some(preview) = load_saved_skin_preview(ctx, &paths.skins_dir(), entry) {
+                saved_skin_previews.insert(entry.id.clone(), preview);
+            }
+        }
+        let (skin_raw_rgba, skin_preview_texture, skin_character_texture) = selected_skin_id
+            .as_ref()
+            .and_then(|id| saved_skin_previews.get(id))
+            .map(|p| {
+                (
+                    Some((p.raw_rgba.clone(), p.width, p.height)),
+                    Some(p.sheet_tex.clone()),
+                    p.front_tex.clone(),
+                )
+            })
+            .unwrap_or((None, None, None));
+
         let logo_texture = load_logo_texture(ctx);
         let grass_icon_texture = load_grass_block_texture(ctx);
         let (tx, rx) = mpsc::channel();
@@ -338,6 +380,7 @@ impl LeptonApp {
             focus_mod_search: false,
             installing_slugs: HashSet::new(),
             confirm_uninstall: None,
+            confirm_remove_skin: None,
             mod_icons: HashMap::new(),
             mod_icon_order: VecDeque::new(),
             mod_icons_pending: HashSet::new(),
@@ -375,9 +418,13 @@ impl LeptonApp {
             min_heap_input,
             max_heap_input,
             danger_zone_open: false,
-            active_skin_variant: SkinVariant::Classic,
-            selected_skin_path: None,
-            skin_preview_texture: None,
+            active_skin_variant,
+            saved_skins,
+            selected_skin_id,
+            saved_skin_previews,
+            skin_raw_rgba,
+            skin_preview_texture,
+            skin_character_texture,
             skin_busy: false,
             skin_status: None,
         }
@@ -436,7 +483,7 @@ impl LeptonApp {
                     self.device_code_prompt = None;
                     self.busy_label = None;
                     self.status_line =
-                        "Mojang AppID review pending (HTTP 403) — Developer Mode available"
+                        "Mojang AppID review pending (HTTP 403) — Offline Mode available"
                             .to_string();
                 }
                 WorkerEvent::AuthFailed(err) => {
@@ -506,42 +553,39 @@ impl LeptonApp {
                     self.apply_import_result(kind, summary);
                 }
                 WorkerEvent::SkinFilePicked(path) => {
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        if let Ok(img) = image::load_from_memory(&bytes) {
-                            let rgba = img.into_rgba8();
-                            let size = [rgba.width() as usize, rgba.height() as usize];
-                            let color_image =
-                                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                            self.skin_preview_texture = Some(ctx.load_texture(
-                                "lepton_skin_preview",
-                                color_image,
-                                TextureOptions::NEAREST,
+                    match add_saved_skin(&self.paths.skins_dir(), &path, self.active_skin_variant) {
+                        Ok(entry) => {
+                            if let Some(preview) =
+                                load_saved_skin_preview(ctx, &self.paths.skins_dir(), &entry)
+                            {
+                                self.saved_skin_previews.insert(entry.id.clone(), preview);
+                            }
+                            let added_name = entry.name.clone();
+                            let added_id = entry.id.clone();
+                            self.saved_skins.insert(0, entry);
+                            self.select_saved_skin(added_id);
+                            self.skin_status = Some((
+                                format!("Added '{added_name}' to your library."),
+                                theme::OK_GREEN,
                             ));
+                            self.status_line = format!("Added skin '{added_name}'");
+                        }
+                        Err(e) => {
+                            self.skin_status = Some((e.to_string(), theme::ERR_RED));
+                            self.status_line = format!("Failed to add skin: {e}");
                         }
                     }
-                    let label = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("skin.png")
-                        .to_string();
-                    self.selected_skin_path = Some(path);
-                    self.skin_status = Some((format!("Selected {label}"), theme::ACCENT_CYAN));
                 }
                 WorkerEvent::SkinLoaded { info, preview_rgba } => {
                     self.skin_busy = false;
+                    if let Some(skin) = &info {
+                        self.active_skin_variant = skin.variant;
+                    }
                     if let Some((rgba, w, h)) = preview_rgba {
-                        let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                            [w as usize, h as usize],
-                            &rgba,
-                        );
-                        self.skin_preview_texture = Some(ctx.load_texture(
-                            "lepton_skin_preview",
-                            color_image,
-                            TextureOptions::NEAREST,
-                        ));
+                        self.skin_raw_rgba = Some((rgba, w, h));
+                        self.rebuild_skin_textures(ctx);
                     }
                     if let Some(skin) = info {
-                        self.active_skin_variant = skin.variant;
                         self.skin_status = Some((
                             format!("Active skin: {}", skin.variant.display_name()),
                             theme::OK_GREEN,
@@ -556,12 +600,11 @@ impl LeptonApp {
                 WorkerEvent::SkinUploaded { info } => {
                     self.skin_busy = false;
                     self.active_skin_variant = info.variant;
-                    self.selected_skin_path = None;
                     self.skin_status = Some((
-                        format!("Skin updated! ({})", info.variant.display_name()),
+                        format!("Skin applied! ({})", info.variant.display_name()),
                         theme::OK_GREEN,
                     ));
-                    self.status_line = "Skin updated!".to_string();
+                    self.status_line = "Skin applied!".to_string();
                 }
                 WorkerEvent::SkinError(err) => {
                     self.skin_busy = false;
@@ -810,6 +853,64 @@ impl LeptonApp {
         }
     }
 
+    fn select_saved_skin(&mut self, id: String) {
+        if let Some(entry) = self.saved_skins.iter().find(|s| s.id == id).cloned() {
+            self.selected_skin_id = Some(entry.id.clone());
+            self.active_skin_variant = entry.variant;
+            if let Some(preview) = self.saved_skin_previews.get(&entry.id) {
+                self.skin_raw_rgba =
+                    Some((preview.raw_rgba.clone(), preview.width, preview.height));
+                self.skin_preview_texture = Some(preview.sheet_tex.clone());
+                self.skin_character_texture = preview.front_tex.clone();
+            } else {
+                self.skin_raw_rgba = None;
+                self.skin_preview_texture = None;
+                self.skin_character_texture = None;
+            }
+            self.skin_status = None;
+        }
+    }
+
+    fn update_selected_skin_variant(&mut self, ctx: &egui::Context, variant: SkinVariant) {
+        self.active_skin_variant = variant;
+        if let Some(sel_id) = self.selected_skin_id.clone() {
+            if let Ok(updated) = set_skin_variant(&self.paths.skins_dir(), &sel_id, variant) {
+                if let Some(slot) = self.saved_skins.iter_mut().find(|s| s.id == sel_id) {
+                    *slot = updated;
+                }
+            }
+            if let Some(preview) = self.saved_skin_previews.get_mut(&sel_id) {
+                preview.front_tex =
+                    build_skin_front_preview(&preview.raw_rgba, preview.width, preview.height, variant)
+                        .map(|img| {
+                            ctx.load_texture(
+                                format!("lepton_skin_front_{sel_id}"),
+                                img,
+                                TextureOptions::NEAREST,
+                            )
+                        });
+                self.skin_character_texture = preview.front_tex.clone();
+                return;
+            }
+        }
+        self.rebuild_skin_textures(ctx);
+    }
+
+    fn rebuild_skin_textures(&mut self, ctx: &egui::Context) {
+        let Some((ref rgba, w, h)) = self.skin_raw_rgba else {
+            self.skin_preview_texture = None;
+            self.skin_character_texture = None;
+            return;
+        };
+        let sheet = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba);
+        self.skin_preview_texture =
+            Some(ctx.load_texture("lepton_skin_preview", sheet, TextureOptions::NEAREST));
+        self.skin_character_texture =
+            build_skin_front_preview(rgba, w, h, self.active_skin_variant).map(|img| {
+                ctx.load_texture("lepton_skin_character", img, TextureOptions::NEAREST)
+            });
+    }
+
     fn pick_skin_file(&mut self, ctx: egui::Context) {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -872,21 +973,30 @@ impl LeptonApp {
     fn trigger_skin_upload(&mut self, ctx: egui::Context) {
         let Some(session) = self.session.clone() else {
             self.skin_status = Some((
-                "Sign in with a Microsoft account to upload skins.".to_string(),
+                "Sign in with a Microsoft account to apply skins.".to_string(),
                 theme::ERR_RED,
             ));
             return;
         };
-        let Some(path) = self.selected_skin_path.clone() else {
+        let Some(entry) = self
+            .selected_skin_id
+            .as_ref()
+            .and_then(|id| self.saved_skins.iter().find(|s| s.id == *id))
+            .cloned()
+        else {
             self.skin_status = Some((
-                "Choose a .png skin file first.".to_string(),
+                "Add and select a skin from your library first.".to_string(),
                 theme::WARN_AMBER,
             ));
             return;
         };
+        let path = saved_skin_path(&self.paths.skins_dir(), &entry);
         self.skin_busy = true;
-        self.skin_status = Some(("Uploading skin to Mojang...".to_string(), theme::ACCENT_CYAN));
-        let variant = self.active_skin_variant;
+        self.skin_status = Some((
+            format!("Applying '{}' to Mojang...", entry.name),
+            theme::ACCENT_CYAN,
+        ));
+        let variant = entry.variant;
         let http = self.http.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -1383,7 +1493,7 @@ impl LeptonApp {
 
         let Some(session) = self.session.clone() else {
             let msg =
-                "Sign in with Microsoft or enable Developer Mode in the bottom-left sidebar."
+                "Sign in with Microsoft or enable Offline Mode in the bottom-left sidebar."
                     .to_string();
             self.launch_error = Some(msg.clone());
             self.status_line = msg;
@@ -1522,6 +1632,7 @@ impl LeptonApp {
                     (ActivePage::Mods, "◈", "Mods"),
                     (ActivePage::Shaders, "✦", "Shaders"),
                     (ActivePage::ResourcePacks, "▤", "Resource Packs"),
+                    (ActivePage::Skins, "◉", "Skins"),
                     (ActivePage::Settings, "⚙", "Settings"),
                 ] {
                     let active = self.active_page == page;
@@ -1669,12 +1780,12 @@ impl LeptonApp {
 
                             ui.horizontal(|ui| {
                                 let label_text = if dev_on {
-                                    RichText::new("Developer Mode")
+                                    RichText::new("Offline Mode")
                                         .size(11.5)
                                         .strong()
                                         .color(Color32::from_rgb(196, 181, 253))
                                 } else {
-                                    RichText::new("Developer Mode")
+                                    RichText::new("Offline Mode")
                                         .size(11.5)
                                         .color(theme::TEXT_MUTED)
                                 };
@@ -1967,29 +2078,83 @@ impl LeptonApp {
         if !self.new_instance.open {
             return;
         }
-        let mut keep_open = self.new_instance.open;
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut backdrop_clicked = false;
+        let mut close_clicked = false;
         let mut cancel_clicked = false;
         let mut create_now = false;
 
-        egui::Window::new(
-            RichText::new("New Instance")
-                .size(15.0)
-                .strong()
-                .color(theme::TEXT_BRIGHT),
-        )
-        .open(&mut keep_open)
-        .collapsible(false)
-        .resizable(false)
-        .frame(theme::modal_frame())
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .fixed_size(egui::vec2(500.0, 490.0))
-        .show(ctx, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new("Instance Name")
-                    .size(12.0)
-                    .color(theme::TEXT_MUTED),
-            );
+        // Dim clickable backdrop so clicking outside the modal closes it cleanly.
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("new_instance_backdrop"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(6, 8, 12, 165));
+                if resp.clicked() {
+                    backdrop_clicked = true;
+                }
+            });
+
+        egui::Window::new("New Instance")
+            .id(egui::Id::new("new_instance_modal_window"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .frame(theme::modal_frame())
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(500.0, 496.0))
+            .show(ctx, |ui| {
+                ui.set_width(ui.available_width());
+
+                // Custom header bar with spacious 32×32 close target.
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("New Instance")
+                            .size(16.0)
+                            .strong()
+                            .color(theme::TEXT_BRIGHT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (btn_rect, btn_resp) =
+                            ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                        let bg = if btn_resp.hovered() {
+                            theme::BG_HOVER
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let fg = if btn_resp.hovered() {
+                            theme::TEXT_BRIGHT
+                        } else {
+                            theme::TEXT_MUTED
+                        };
+                        ui.painter().rect_filled(
+                            btn_rect,
+                            egui::CornerRadius::same(theme::RADIUS_CONTROL),
+                            bg,
+                        );
+                        ui.painter().text(
+                            btn_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "×",
+                            egui::FontId::proportional(19.0),
+                            fg,
+                        );
+                        if btn_resp.on_hover_text("Close (Esc)").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                ui.label(
+                    RichText::new("Instance Name")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
             theme::styled_text_edit(
                 ui,
                 &mut self.new_instance.name,
@@ -2261,7 +2426,8 @@ impl LeptonApp {
             });
         });
 
-        self.new_instance.open = keep_open && !cancel_clicked;
+        self.new_instance.open =
+            !cancel_clicked && !close_clicked && !esc_pressed && !backdrop_clicked;
         if create_now {
             let recommended = ModLoader::recommended_for_mc_version(&self.new_instance.mc_version);
             let loader = self.new_instance.loader_override.unwrap_or(recommended);
@@ -3420,131 +3586,6 @@ impl LeptonApp {
             }
         });
 
-        // Skins Management card (full width)
-        theme::card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Skins")
-                        .size(14.0)
-                        .strong()
-                        .color(theme::TEXT_BRIGHT),
-                );
-                theme::pill_frame(
-                    Color32::from_rgb(20, 44, 62),
-                    theme::ACCENT_CYAN,
-                )
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(self.active_skin_variant.display_name())
-                            .size(11.0)
-                            .color(theme::ACCENT_CYAN),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.skin_busy {
-                        ui.spinner();
-                    } else if theme::secondary_button(ui, "Refresh").clicked() {
-                        self.refresh_active_skin(ctx.clone());
-                    }
-                });
-            });
-
-            ui.horizontal(|ui| {
-                // Crisp 64x64 pixel-art skin texture preview (or subtle placeholder).
-                if let Some(ref tex) = self.skin_preview_texture {
-                    ui.add(
-                        egui::Image::new(tex)
-                            .fit_to_exact_size(egui::vec2(64.0, 64.0))
-                            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL)),
-                    );
-                } else {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
-                    ui.painter().rect(
-                        rect,
-                        egui::CornerRadius::same(theme::RADIUS_CONTROL),
-                        theme::BG_INPUT,
-                        egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
-                        egui::StrokeKind::Inside,
-                    );
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "PNG",
-                        egui::FontId::monospace(12.0),
-                        theme::TEXT_DIM,
-                    );
-                }
-
-                ui.add_space(6.0);
-
-                ui.vertical(|ui| {
-                    let uname = self
-                        .session
-                        .as_ref()
-                        .map(|s| s.username.as_str())
-                        .unwrap_or("Not signed in");
-                    ui.label(
-                        RichText::new(uname)
-                            .size(13.5)
-                            .strong()
-                            .color(theme::TEXT_BRIGHT),
-                    );
-
-                    ui.horizontal(|ui| {
-                        if theme::secondary_button(ui, "Choose Skin (.png)").clicked() {
-                            self.pick_skin_file(ctx.clone());
-                        }
-                        if theme::pill_select_button(
-                            ui,
-                            self.active_skin_variant == SkinVariant::Classic,
-                            "Classic",
-                        )
-                        .clicked()
-                        {
-                            self.active_skin_variant = SkinVariant::Classic;
-                        }
-                        if theme::pill_select_button(
-                            ui,
-                            self.active_skin_variant == SkinVariant::Slim,
-                            "Slim",
-                        )
-                        .clicked()
-                        {
-                            self.active_skin_variant = SkinVariant::Slim;
-                        }
-                        let upload_btn = egui::Button::new(
-                            RichText::new("Upload Skin")
-                                .strong()
-                                .color(Color32::from_rgb(10, 14, 20)),
-                        )
-                        .fill(theme::ACCENT_CYAN)
-                        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
-                        .min_size(egui::vec2(106.0, 30.0));
-                        if ui
-                            .add_enabled(!self.skin_busy, upload_btn)
-                            .clicked()
-                        {
-                            self.trigger_skin_upload(ctx.clone());
-                        }
-                    });
-
-                    if let Some((ref msg, col)) = self.skin_status {
-                        ui.label(RichText::new(msg).size(11.5).color(col));
-                    } else if self.config.developer_mode {
-                        ui.label(
-                            RichText::new(
-                                "Offline / Developer Mode active — Mojang skin uploads require a Microsoft account.",
-                            )
-                            .size(11.5)
-                            .color(theme::TEXT_MUTED),
-                        );
-                    }
-                });
-            });
-        });
-
         // Global RAM Slider (1536 MB default, no hard 1024 MB cap) — full width
         theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -3612,6 +3653,33 @@ impl LeptonApp {
                         .color(theme::WARN_AMBER),
                 );
             }
+
+            let active_inst_override = self.active_instance().and_then(|i| i.max_heap_mb_override);
+            let (eff_min, eff_max) = resolve_effective_heap_mb(
+                self.config.global_ram_mb,
+                active_inst_override,
+                &self.config.danger_zone,
+                self.system_mem.total_mb,
+            );
+            let eff_source = if self.config.danger_zone.acknowledged
+                && self.config.danger_zone.max_heap_mb_override.is_some()
+            {
+                "Danger Zone override"
+            } else if active_inst_override.is_some() {
+                "active instance override"
+            } else if self.config.global_ram_mb.is_some() {
+                "global slider"
+            } else {
+                "default"
+            };
+            ui.label(
+                RichText::new(format!(
+                    "Effective next launch: -Xms{eff_min}M -Xmx{eff_max}M ({eff_source})"
+                ))
+                .size(11.0)
+                .monospace()
+                .color(theme::TEXT_DIM),
+            );
         });
 
         // Runtime & cache summary (full width)
@@ -3811,8 +3879,10 @@ impl LeptonApp {
                                 .color(theme::WARN_AMBER),
                         );
                     }
-                } else if let Ok(preview) = build_jvm_settings(
+                } else if let Ok(preview) = build_jvm_settings_with_overrides(
                     &self.config.danger_zone,
+                    self.config.global_ram_mb,
+                    self.active_instance().and_then(|i| i.max_heap_mb_override),
                     self.detected_java_major.unwrap_or(21),
                     self.system_mem.total_mb,
                 ) {
@@ -3825,6 +3895,442 @@ impl LeptonApp {
                 }
             });
         });
+    }
+
+    fn render_skins_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let is_msa = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.mode == AuthMode::Microsoft)
+            && !self.config.developer_mode;
+        let selected_entry = self
+            .selected_skin_id
+            .as_ref()
+            .and_then(|id| self.saved_skins.iter().find(|s| s.id == *id))
+            .cloned();
+
+        ui.horizontal(|ui| {
+            ui.heading(
+                RichText::new("Skins")
+                    .size(22.0)
+                    .strong()
+                    .color(theme::TEXT_BRIGHT),
+            );
+            theme::pill_frame(Color32::from_rgb(20, 44, 62), theme::ACCENT_CYAN).show(ui, |ui| {
+                ui.label(
+                    RichText::new(self.active_skin_variant.display_name())
+                        .size(11.5)
+                        .color(theme::ACCENT_CYAN),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let add_btn = egui::Button::new(
+                    RichText::new("+ Add Skin")
+                        .size(12.5)
+                        .strong()
+                        .color(Color32::from_rgb(10, 14, 20)),
+                )
+                .fill(theme::ACCENT_CYAN)
+                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                .min_size(egui::vec2(106.0, 30.0));
+                if ui.add(add_btn).clicked() {
+                    self.pick_skin_file(ctx.clone());
+                }
+                if self.skin_busy {
+                    ui.spinner();
+                } else {
+                    let refresh_btn = egui::Button::new(
+                        RichText::new("Refresh")
+                            .size(12.5)
+                            .color(if is_msa {
+                                theme::TEXT_PRIMARY
+                            } else {
+                                theme::TEXT_DIM
+                            }),
+                    )
+                    .fill(theme::BG_HOVER)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_BUTTON))
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                    .min_size(egui::vec2(86.0, 30.0));
+                    if ui
+                        .add_enabled(is_msa, refresh_btn)
+                        .on_disabled_hover_text("Sign in with a Microsoft account to fetch your active skin.")
+                        .clicked()
+                    {
+                        self.refresh_active_skin(ctx.clone());
+                    }
+                }
+            });
+        });
+
+        ui.label(
+            RichText::new("Manage your saved Minecraft skins and apply the selected skin to your profile.")
+                .size(12.5)
+                .color(theme::TEXT_MUTED),
+        );
+
+        ui.add_space(6.0);
+
+        if !is_msa {
+            let banner_bg = if self.config.developer_mode {
+                Color32::from_rgb(32, 24, 48)
+            } else {
+                Color32::from_rgb(44, 36, 18)
+            };
+            let banner_border = if self.config.developer_mode {
+                theme::ACCENT_VIOLET
+            } else {
+                theme::WARN_AMBER
+            };
+            let banner_fg = if self.config.developer_mode {
+                Color32::from_rgb(196, 181, 253)
+            } else {
+                theme::WARN_AMBER
+            };
+            let banner_msg = if self.config.developer_mode {
+                "Offline Mode is active — Mojang skin uploads and active profile lookups require a signed-in Microsoft account. You can still manage and preview saved skins below."
+            } else {
+                "Sign in with a Microsoft account from the sidebar to fetch or apply skins to Mojang. You can still manage and preview saved skins below."
+            };
+            theme::pill_frame(banner_bg, banner_border).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(banner_msg).size(12.0).color(banner_fg));
+            });
+            ui.add_space(6.0);
+        }
+
+        // Active / selected skin card (top)
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                // Front-facing player preview box.
+                ui.vertical(|ui| {
+                    let (frame_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(120.0, 176.0), egui::Sense::hover());
+                    ui.painter().rect(
+                        frame_rect,
+                        egui::CornerRadius::same(theme::RADIUS_CARD),
+                        theme::BG_INPUT,
+                        egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                        egui::StrokeKind::Inside,
+                    );
+                    if let Some(ref tex) = self.skin_character_texture {
+                        let inner = egui::Rect::from_center_size(
+                            frame_rect.center(),
+                            egui::vec2(76.0, 152.0),
+                        );
+                        ui.put(
+                            inner,
+                            egui::Image::new(tex).fit_to_exact_size(egui::vec2(76.0, 152.0)),
+                        );
+                    } else if let Some(ref tex) = self.skin_preview_texture {
+                        let inner = egui::Rect::from_center_size(
+                            frame_rect.center(),
+                            egui::vec2(88.0, 88.0),
+                        );
+                        ui.put(
+                            inner,
+                            egui::Image::new(tex).fit_to_exact_size(egui::vec2(88.0, 88.0)),
+                        );
+                    } else {
+                        ui.painter().text(
+                            frame_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "No Skin\nSelected",
+                            egui::FontId::proportional(12.0),
+                            theme::TEXT_DIM,
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(frame_rect.width(), 16.0),
+                        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                        |ui| {
+                            ui.label(
+                                RichText::new("Front Preview")
+                                    .size(10.5)
+                                    .color(theme::TEXT_DIM),
+                            );
+                        },
+                    );
+                });
+
+                ui.add_space(16.0);
+
+                ui.vertical(|ui| {
+                    let heading = selected_entry
+                        .as_ref()
+                        .map(|e| e.name.as_str())
+                        .or_else(|| self.session.as_ref().map(|s| s.username.as_str()))
+                        .unwrap_or("Not signed in");
+                    ui.label(
+                        RichText::new(heading)
+                            .size(16.0)
+                            .strong()
+                            .color(theme::TEXT_BRIGHT),
+                    );
+                    let uname = self
+                        .session
+                        .as_ref()
+                        .map(|s| s.username.as_str())
+                        .unwrap_or("Not signed in");
+                    let mode_text = if self.config.developer_mode {
+                        format!("{uname} · Offline Account")
+                    } else if is_msa {
+                        format!("{uname} · Microsoft Account")
+                    } else {
+                        "Signed out".to_string()
+                    };
+                    ui.label(RichText::new(mode_text).size(11.5).color(theme::TEXT_MUTED));
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("Arm Model")
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.horizontal(|ui| {
+                        let prev = self.active_skin_variant;
+                        if theme::pill_select_button(
+                            ui,
+                            self.active_skin_variant == SkinVariant::Classic,
+                            "Classic (4px)",
+                        )
+                        .clicked()
+                        {
+                            self.active_skin_variant = SkinVariant::Classic;
+                        }
+                        if theme::pill_select_button(
+                            ui,
+                            self.active_skin_variant == SkinVariant::Slim,
+                            "Slim (3px)",
+                        )
+                        .clicked()
+                        {
+                            self.active_skin_variant = SkinVariant::Slim;
+                        }
+                        if self.active_skin_variant != prev {
+                            self.update_selected_skin_variant(ctx, self.active_skin_variant);
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    let apply_enabled = is_msa && !self.skin_busy && selected_entry.is_some();
+                    let disabled_tip = if !is_msa {
+                        "Applying skins requires a signed-in Microsoft account (unavailable in Offline Mode)."
+                    } else if selected_entry.is_none() {
+                        "Add and select a skin below to apply it."
+                    } else {
+                        "Applying skin..."
+                    };
+                    let apply_btn = egui::Button::new(
+                        RichText::new("Apply Skin")
+                            .strong()
+                            .color(if apply_enabled {
+                                Color32::from_rgb(10, 14, 20)
+                            } else {
+                                theme::TEXT_DIM
+                            }),
+                    )
+                    .fill(if apply_enabled {
+                        theme::ACCENT_CYAN
+                    } else {
+                        theme::BG_HOVER
+                    })
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                    .min_size(egui::vec2(118.0, 32.0));
+                    if ui
+                        .add_enabled(apply_enabled, apply_btn)
+                        .on_disabled_hover_text(disabled_tip)
+                        .clicked()
+                    {
+                        self.trigger_skin_upload(ctx.clone());
+                    }
+
+                    if let Some((ref msg, col)) = self.skin_status {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(msg).size(12.0).color(col));
+                    }
+
+                    if let Some(ref tex) = self.skin_preview_texture {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Texture Sheet (64×64)")
+                                .size(11.0)
+                                .color(theme::TEXT_DIM),
+                        );
+                        ui.add(
+                            egui::Image::new(tex)
+                                .fit_to_exact_size(egui::vec2(64.0, 64.0))
+                                .corner_radius(egui::CornerRadius::same(4)),
+                        );
+                    }
+                });
+            });
+        });
+
+        // Saved Skins library grid (below active card)
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(format!("Saved Skins ({})", self.saved_skins.len()))
+                .size(14.5)
+                .strong()
+                .color(theme::TEXT_BRIGHT),
+        );
+
+        let mut select_id: Option<String> = None;
+        let mut remove_target: Option<(String, String)> = None;
+
+        if self.saved_skins.is_empty() {
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("No saved skins yet.")
+                        .size(13.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new("Click + Add Skin in the top right to import a 64×64 or 64×32 Minecraft skin (.png).")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+        } else {
+            let avail_w = ui.available_width();
+            let card_w = 176.0_f32;
+            let gap = 12.0_f32;
+            let cols = ((avail_w + gap) / (card_w + gap)).floor().max(1.0) as usize;
+
+            egui::Grid::new("saved_skins_grid")
+                .num_columns(cols)
+                .spacing([gap, gap])
+                .show(ui, |ui| {
+                    for (idx, entry) in self.saved_skins.iter().enumerate() {
+                        let is_selected = self.selected_skin_id.as_deref() == Some(entry.id.as_str());
+                        let border = if is_selected {
+                            egui::Stroke::new(1.5_f32, theme::ACCENT_CYAN)
+                        } else {
+                            egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+                        };
+                        let card_resp = egui::Frame::new()
+                            .fill(theme::BG_CARD)
+                            .stroke(border)
+                            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
+                            .inner_margin(egui::Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(card_w - 24.0);
+                                ui.vertical_centered(|ui| {
+                                    let (p_rect, p_resp) = ui.allocate_exact_size(
+                                        egui::vec2(76.0, 96.0),
+                                        egui::Sense::click(),
+                                    );
+                                    ui.painter().rect(
+                                        p_rect,
+                                        egui::CornerRadius::same(theme::RADIUS_CONTROL),
+                                        theme::BG_INPUT,
+                                        egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if let Some(prev) = self.saved_skin_previews.get(&entry.id) {
+                                        if let Some(ref front) = prev.front_tex {
+                                            let inner = egui::Rect::from_center_size(
+                                                p_rect.center(),
+                                                egui::vec2(42.0, 84.0),
+                                            );
+                                            ui.put(
+                                                inner,
+                                                egui::Image::new(front)
+                                                    .fit_to_exact_size(egui::vec2(42.0, 84.0)),
+                                            );
+                                        } else {
+                                            let inner = egui::Rect::from_center_size(
+                                                p_rect.center(),
+                                                egui::vec2(56.0, 56.0),
+                                            );
+                                            ui.put(
+                                                inner,
+                                                egui::Image::new(&prev.sheet_tex)
+                                                    .fit_to_exact_size(egui::vec2(56.0, 56.0)),
+                                            );
+                                        }
+                                    }
+                                    if p_resp.clicked() {
+                                        select_id = Some(entry.id.clone());
+                                    }
+
+                                    ui.add_space(6.0);
+                                    let display_name = truncate_label(&entry.name, 18);
+                                    let name_resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(display_name)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(theme::TEXT_BRIGHT),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if name_resp.on_hover_text(&entry.name).clicked() {
+                                        select_id = Some(entry.id.clone());
+                                    }
+
+                                    ui.add_space(2.0);
+                                    theme::pill_frame(
+                                        Color32::from_rgb(20, 44, 62),
+                                        if is_selected {
+                                            theme::ACCENT_CYAN
+                                        } else {
+                                            theme::BORDER_SUBTLE
+                                        },
+                                    )
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(entry.variant.display_name())
+                                                .size(10.5)
+                                                .color(if is_selected {
+                                                    theme::ACCENT_CYAN
+                                                } else {
+                                                    theme::TEXT_MUTED
+                                                }),
+                                        );
+                                    });
+
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        let select_label = if is_selected { "Selected" } else { "Select" };
+                                        if theme::pill_select_button(ui, is_selected, select_label)
+                                            .clicked()
+                                        {
+                                            select_id = Some(entry.id.clone());
+                                        }
+                                        if theme::uninstall_button(ui, "Remove", 66.0).clicked() {
+                                            remove_target =
+                                                Some((entry.id.clone(), entry.name.clone()));
+                                        }
+                                    });
+                                });
+                            })
+                            .response;
+
+                        if card_resp.interact(egui::Sense::click()).clicked()
+                            && remove_target.is_none()
+                        {
+                            select_id = Some(entry.id.clone());
+                        }
+
+                        if (idx + 1) % cols == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+        }
+
+        if let Some(id) = select_id {
+            self.select_saved_skin(id);
+        }
+        if let Some(target) = remove_target {
+            self.confirm_remove_skin = Some(target);
+        }
     }
     fn render_resource_packs_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(active) = self.active_instance().cloned() else {
@@ -4296,6 +4802,76 @@ impl LeptonApp {
     }
 
     fn render_uninstall_modal(&mut self, ctx: &egui::Context) {
+        if let Some((skin_id, skin_name)) = self.confirm_remove_skin.clone() {
+            let mut keep_open = true;
+            let mut cancel = false;
+            let mut confirm = false;
+
+            egui::Window::new(
+                RichText::new("Remove Skin?")
+                    .size(15.0)
+                    .strong()
+                    .color(theme::TEXT_BRIGHT),
+            )
+            .open(&mut keep_open)
+            .collapsible(false)
+            .resizable(false)
+            .frame(theme::modal_frame())
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(420.0, 152.0))
+            .show(ctx, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!("Are you sure you want to remove {skin_name}?"))
+                        .size(13.0)
+                        .color(theme::TEXT_INPUT),
+                );
+                ui.label(
+                    RichText::new("This removes the saved .png copy from your local skin library.")
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::secondary_button(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if theme::destructive_button(ui, "Remove", 104.0).clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+
+            if confirm {
+                match remove_saved_skin(&self.paths.skins_dir(), &skin_id) {
+                    Ok(()) => {
+                        self.saved_skins.retain(|s| s.id != skin_id);
+                        self.saved_skin_previews.remove(&skin_id);
+                        if self.selected_skin_id.as_deref() == Some(skin_id.as_str()) {
+                            if let Some(next_id) = self.saved_skins.first().map(|s| s.id.clone()) {
+                                self.select_saved_skin(next_id);
+                            } else {
+                                self.selected_skin_id = None;
+                                self.skin_raw_rgba = None;
+                                self.skin_preview_texture = None;
+                                self.skin_character_texture = None;
+                            }
+                        }
+                        self.skin_status =
+                            Some((format!("Removed '{skin_name}'."), theme::TEXT_MUTED));
+                        self.status_line = format!("Removed skin '{skin_name}'");
+                    }
+                    Err(e) => {
+                        self.skin_status = Some((e.to_string(), theme::ERR_RED));
+                    }
+                }
+                self.confirm_remove_skin = None;
+            } else if cancel || !keep_open {
+                self.confirm_remove_skin = None;
+            }
+            return;
+        }
+
         let Some((kind, display_name, filename, game_dir)) = self
             .confirm_uninstall
             .as_ref()
@@ -4438,10 +5014,158 @@ impl eframe::App for LeptonApp {
                     ActivePage::Mods => self.render_mods_page(ui, ctx),
                     ActivePage::Shaders => self.render_shaders_page(ui, ctx),
                     ActivePage::ResourcePacks => self.render_resource_packs_page(ui, ctx),
+                    ActivePage::Skins => self.render_skins_page(ui, ctx),
                     ActivePage::Settings => self.render_settings_page(ui, ctx),
                 });
             });
     }
+}
+
+fn load_saved_skin_preview(
+    ctx: &egui::Context,
+    skins_dir: &std::path::Path,
+    entry: &SavedSkinEntry,
+) -> Option<SavedSkinPreview> {
+    let bytes = std::fs::read(saved_skin_path(skins_dir, entry)).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    let raw_rgba = img.into_raw();
+    let sheet =
+        egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &raw_rgba);
+    let sheet_tex = ctx.load_texture(
+        format!("lepton_skin_sheet_{}", entry.id),
+        sheet,
+        TextureOptions::NEAREST,
+    );
+    let front_tex = build_skin_front_preview(&raw_rgba, width, height, entry.variant).map(|ci| {
+        ctx.load_texture(
+            format!("lepton_skin_front_{}", entry.id),
+            ci,
+            TextureOptions::NEAREST,
+        )
+    });
+    Some(SavedSkinPreview {
+        raw_rgba,
+        width,
+        height,
+        sheet_tex,
+        front_tex,
+    })
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn build_skin_front_preview(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    variant: SkinVariant,
+) -> Option<egui::ColorImage> {
+    if width != 64 || (height != 64 && height != 32) {
+        return None;
+    }
+    let out_w = 16usize;
+    let out_h = 32usize;
+    let mut pixels = vec![Color32::TRANSPARENT; out_w * out_h];
+
+    let sample = |sx: usize, sy: usize| -> Color32 {
+        let idx = (sy * width as usize + sx) * 4;
+        if idx + 3 >= rgba.len() {
+            return Color32::TRANSPARENT;
+        }
+        Color32::from_rgba_unmultiplied(rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3])
+    };
+
+    let blend = |dst: Color32, src: Color32| -> Color32 {
+        if src.a() == 0 {
+            return dst;
+        }
+        if src.a() == 255 || dst.a() == 0 {
+            return src;
+        }
+        let sa = src.a() as f32 / 255.0;
+        let da = dst.a() as f32 / 255.0;
+        let out_a = sa + da * (1.0 - sa);
+        let mix = |sc: u8, dc: u8| -> u8 {
+            ((sc as f32 * sa + dc as f32 * da * (1.0 - sa)) / out_a)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Color32::from_rgba_unmultiplied(
+            mix(src.r(), dst.r()),
+            mix(src.g(), dst.g()),
+            mix(src.b(), dst.b()),
+            (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+        )
+    };
+
+    let mut blit = |sx: usize, sy: usize, sw: usize, sh: usize, dx: usize, dy: usize, flip_x: bool| {
+        for y in 0..sh {
+            for x in 0..sw {
+                let src_x = if flip_x { sx + sw - 1 - x } else { sx + x };
+                let p = sample(src_x, sy + y);
+                let dst_idx = (dy + y) * out_w + (dx + x);
+                pixels[dst_idx] = blend(pixels[dst_idx], p);
+            }
+        }
+    };
+
+    let arm_w = match variant {
+        SkinVariant::Classic => 4,
+        SkinVariant::Slim => 3,
+    };
+    let right_arm_dx = 4 - arm_w;
+
+    // Head base + hat overlay
+    blit(8, 8, 8, 8, 4, 0, false);
+    blit(40, 8, 8, 8, 4, 0, false);
+
+    // Body base + optional jacket overlay
+    blit(20, 20, 8, 12, 4, 8, false);
+    if height >= 64 {
+        blit(20, 36, 8, 12, 4, 8, false);
+    }
+
+    // Right arm (viewer's left) + optional sleeve
+    blit(44, 20, arm_w, 12, right_arm_dx, 8, false);
+    if height >= 64 {
+        blit(44, 36, arm_w, 12, right_arm_dx, 8, false);
+    }
+
+    // Left arm (viewer's right), mirrored for legacy 64×32 skins
+    if height >= 64 {
+        blit(36, 52, arm_w, 12, 12, 8, false);
+        blit(52, 52, arm_w, 12, 12, 8, false);
+    } else {
+        blit(44, 20, arm_w, 12, 12, 8, true);
+    }
+
+    // Right leg (viewer's left) + optional pants overlay
+    blit(4, 20, 4, 12, 4, 20, false);
+    if height >= 64 {
+        blit(4, 36, 4, 12, 4, 20, false);
+    }
+
+    // Left leg (viewer's right), mirrored for legacy 64×32 skins
+    if height >= 64 {
+        blit(20, 52, 4, 12, 8, 20, false);
+        blit(4, 52, 4, 12, 8, 20, false);
+    } else {
+        blit(4, 20, 4, 12, 8, 20, true);
+    }
+
+    Some(egui::ColorImage {
+        size: [out_w, out_h],
+        pixels,
+    })
 }
 
 fn load_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {

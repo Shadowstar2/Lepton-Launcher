@@ -113,7 +113,7 @@ pub fn offline_session(username: &str) -> Result<AccountSession> {
     let trimmed = username.trim();
     if trimmed.is_empty() {
         return Err(LeptonError::Auth(
-            "Developer Mode username cannot be empty.".to_string(),
+            "Offline Mode username cannot be empty.".to_string(),
         ));
     }
     if trimmed.len() > 16 {
