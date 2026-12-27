@@ -52,6 +52,10 @@ pub struct LauncherConfig {
     pub default_mc_version: String,
     pub developer_mode: bool,
     pub developer_username: String,
+    /// Optional global max heap (MB) configured via the Settings RAM slider.
+    /// When `None`, Lepton Launcher uses the soft `< 1 GB` auto-tuned default.
+    #[serde(default)]
+    pub global_ram_mb: Option<u64>,
     pub danger_zone: DangerZoneConfig,
     pub close_on_launch: bool,
 }
@@ -62,6 +66,7 @@ impl Default for LauncherConfig {
             default_mc_version: DEFAULT_MC_VERSION.to_string(),
             developer_mode: false,
             developer_username: "LeptonDev".to_string(),
+            global_ram_mb: None,
             danger_zone: DangerZoneConfig::default(),
             close_on_launch: true,
         }

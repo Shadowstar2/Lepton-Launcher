@@ -8,9 +8,15 @@ use sysinfo::System;
 
 use crate::mojang::{evaluate_rules, ArgumentItem, ArgumentValue, MojangArguments};
 
-/// Safe default max heap (MB) targeting < 1 GB total launcher + game RSS on low-end systems.
+/// Soft default max heap (MB) targeting < 1 GB total launcher + game RSS on low-end systems.
+/// Users can freely raise allocation via the global or per-instance RAM sliders (no hard cap).
 pub const SAFE_LOW_RAM_MAX_HEAP_MB: u64 = 768;
 pub const SAFE_LOW_RAM_MIN_HEAP_MB: u64 = 256;
+
+/// UI RAM slider bounds and increment step (MB).
+pub const RAM_SLIDER_MIN_MB: u64 = 512;
+pub const RAM_SLIDER_MAX_MB: u64 = 16384;
+pub const RAM_SLIDER_STEP_MB: u64 = 256;
 
 /// Brand string passed via `-Dminecraft.launcher.brand`.
 pub const LAUNCHER_BRAND: &str = "Lepton Launcher";
@@ -148,28 +154,88 @@ pub fn validate_danger_zone(
     report
 }
 
+/// Resolves effective `(min_heap_mb, max_heap_mb)` with precedence:
+/// Danger Zone override > Per-instance slider > Global slider > soft `< 1 GB` default.
+/// Never clamps user-chosen heap sizes to 1024 MB.
+pub fn resolve_effective_heap_mb(
+    global_ram_mb: Option<u64>,
+    instance_ram_mb: Option<u64>,
+    danger_zone: &DangerZoneConfig,
+    total_ram_mb: u64,
+) -> (u64, u64) {
+    let (default_min, default_max) = recommended_heap_mb(total_ram_mb);
+    let max_mb = if danger_zone.acknowledged && danger_zone.max_heap_mb_override.is_some() {
+        danger_zone.max_heap_mb_override.unwrap_or(default_max)
+    } else if let Some(inst_mb) = instance_ram_mb {
+        inst_mb
+    } else if let Some(glob_mb) = global_ram_mb {
+        glob_mb
+    } else {
+        default_max
+    };
+
+    let min_mb = if danger_zone.acknowledged && danger_zone.min_heap_mb_override.is_some() {
+        danger_zone.min_heap_mb_override.unwrap_or(default_min)
+    } else {
+        (max_mb / 2).clamp(SAFE_LOW_RAM_MIN_HEAP_MB, max_mb)
+    };
+
+    (min_mb, max_mb)
+}
+
+/// Returns non-blocking advisory warnings for a chosen max heap size (MB).
+pub fn ram_advisory_warnings(
+    max_heap_mb: u64,
+    total_ram_mb: u64,
+    has_shaders: bool,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if has_shaders && max_heap_mb < 2048 {
+        warnings.push(
+            "Shaderpacks are installed — allocating 2048–4096 MB is recommended for smoother shader performance."
+                .to_string(),
+        );
+    }
+    let seventy_five_pct = ((total_ram_mb as f64) * 0.75).floor() as u64;
+    if max_heap_mb > seventy_five_pct {
+        warnings.push(format!(
+            "Allocated RAM ({max_heap_mb} MB) exceeds 75% of system RAM ({total_ram_mb} MB). This may cause swapping or slowdown."
+        ));
+    }
+    warnings
+}
+
 /// Builds tuned JVM arguments for the detected Java version and active Danger Zone settings.
 pub fn build_jvm_settings(
     danger_zone: &DangerZoneConfig,
     java_major_version: u32,
     total_ram_mb: u64,
 ) -> Result<JvmSettings> {
-    let validation = validate_danger_zone(danger_zone, total_ram_mb);
-    if !validation.is_valid() {
-        return Err(LeptonError::InvalidJvmConfig(validation.errors.join(" | ")));
-    }
+    build_jvm_settings_with_overrides(danger_zone, None, None, java_major_version, total_ram_mb)
+}
 
-    let (default_min, default_max) = recommended_heap_mb(total_ram_mb);
-    let min_heap_mb = if danger_zone.acknowledged {
-        danger_zone.min_heap_mb_override.unwrap_or(default_min)
-    } else {
-        default_min
-    };
-    let max_heap_mb = if danger_zone.acknowledged {
-        danger_zone.max_heap_mb_override.unwrap_or(default_max)
-    } else {
-        default_max
-    };
+/// Builds tuned JVM arguments respecting optional global and per-instance RAM sliders
+/// with no hard 1024 MB cap.
+pub fn build_jvm_settings_with_overrides(
+    danger_zone: &DangerZoneConfig,
+    global_ram_mb: Option<u64>,
+    instance_ram_mb: Option<u64>,
+    java_major_version: u32,
+    total_ram_mb: u64,
+) -> Result<JvmSettings> {
+    let (min_heap_mb, max_heap_mb) =
+        resolve_effective_heap_mb(global_ram_mb, instance_ram_mb, danger_zone, total_ram_mb);
+
+    if max_heap_mb < 128 {
+        return Err(LeptonError::InvalidJvmConfig(
+            "Max heap (-Xmx) must be at least 128 MB to start the Minecraft JVM.".to_string(),
+        ));
+    }
+    if min_heap_mb > max_heap_mb {
+        return Err(LeptonError::InvalidJvmConfig(format!(
+            "Min heap (-Xms {min_heap_mb} MB) cannot exceed Max heap (-Xmx {max_heap_mb} MB)."
+        )));
+    }
 
     let mut args = vec![
         format!("-Xms{min_heap_mb}M"),
@@ -403,6 +469,46 @@ mod tests {
         assert!(settings.max_heap_mb <= SAFE_LOW_RAM_MAX_HEAP_MB);
         assert_eq!(settings.gc_profile, GcProfile::LowRamG1);
         assert!(settings.args.iter().any(|a| a == "-XX:+UseG1GC"));
+    }
+
+    #[test]
+    fn ram_sliders_have_no_1024_mb_hard_cap_and_respect_precedence() {
+        let dz = DangerZoneConfig::default();
+
+        // Global slider above 1024 MB works without Danger Zone unlock.
+        let s_global =
+            build_jvm_settings_with_overrides(&dz, Some(4096), None, 21, 16384).unwrap();
+        assert_eq!(s_global.max_heap_mb, 4096);
+        assert!(s_global.args.contains(&"-Xmx4096M".to_string()));
+        assert_eq!(s_global.gc_profile, GcProfile::Zgc);
+
+        // Per-instance override beats global slider, including 16384 MB.
+        let s_inst =
+            build_jvm_settings_with_overrides(&dz, Some(4096), Some(16384), 21, 32768).unwrap();
+        assert_eq!(s_inst.max_heap_mb, 16384);
+        assert!(s_inst.args.contains(&"-Xmx16384M".to_string()));
+
+        // Acknowledged Danger Zone override beats both.
+        let dz_override = DangerZoneConfig {
+            acknowledged: true,
+            max_heap_mb_override: Some(6144),
+            ..Default::default()
+        };
+        let s_dz =
+            build_jvm_settings_with_overrides(&dz_override, Some(4096), Some(2048), 21, 16384)
+                .unwrap();
+        assert_eq!(s_dz.max_heap_mb, 6144);
+    }
+
+    #[test]
+    fn advisory_warnings_flag_low_heap_with_shaders_and_near_system_ram() {
+        let shader_warns = ram_advisory_warnings(768, 16384, true);
+        assert!(shader_warns.iter().any(|w| w.contains("Shaderpacks")));
+
+        let ram_warns = ram_advisory_warnings(7168, 8192, false);
+        assert!(ram_warns.iter().any(|w| w.contains("75%")));
+
+        assert!(ram_advisory_warnings(768, 16384, false).is_empty());
     }
 
     #[test]

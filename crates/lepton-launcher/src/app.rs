@@ -18,8 +18,9 @@ use lepton_core::instance::{
     load_or_create_default_instance, prepare_full_boot_spec, save_config, save_instance,
 };
 use lepton_core::jvm::{
-    build_jvm_settings, detect_system_memory, probe_java_version, recommended_heap_mb,
-    resolve_java_executable, validate_danger_zone,
+    build_jvm_settings, detect_system_memory, probe_java_version, ram_advisory_warnings,
+    recommended_heap_mb, resolve_java_executable, validate_danger_zone, RAM_SLIDER_MAX_MB,
+    RAM_SLIDER_MIN_MB, RAM_SLIDER_STEP_MB,
 };
 use lepton_core::modrinth::{
     delete_installed_mod, delete_installed_shader, list_installed_mods, list_installed_shaders,
@@ -816,6 +817,7 @@ impl LeptonApp {
 
         let http = self.http.clone();
         let paths = self.paths.clone();
+        let global_ram_mb = self.config.global_ram_mb;
         let danger_zone = self.config.danger_zone.clone();
         let tx = self.tx.clone();
 
@@ -827,6 +829,7 @@ impl LeptonApp {
                 &paths,
                 &mut instance,
                 &session,
+                global_ram_mb,
                 &danger_zone,
                 move |stage| {
                     let _ = progress_tx.send(WorkerEvent::LaunchProgress {
@@ -1733,6 +1736,80 @@ impl LeptonApp {
             });
         });
 
+        // Optional per-instance RAM override slider (Manage Instance)
+        let (_, rec_max) = recommended_heap_mb(self.system_mem.total_mb);
+        let global_effective = self.config.global_ram_mb.unwrap_or(rec_max);
+        let has_shaders = !self.installed_shaders.is_empty();
+        let mut override_enabled = active.max_heap_mb_override.is_some();
+        let mut slider_val = active.max_heap_mb_override.unwrap_or(global_effective);
+        let mut save_inst_ram: Option<Option<u64>> = None;
+
+        theme::card_frame()
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Instance Memory Override")
+                            .size(12.5)
+                            .strong()
+                            .color(theme::TEXT_BRIGHT),
+                    );
+                    if theme::toggle_switch(ui, &mut override_enabled, theme::ACCENT_CYAN).changed()
+                    {
+                        save_inst_ram = Some(if override_enabled {
+                            Some(slider_val.clamp(RAM_SLIDER_MIN_MB, RAM_SLIDER_MAX_MB))
+                        } else {
+                            None
+                        });
+                    }
+
+                    if override_enabled {
+                        ui.add_space(6.0);
+                        let resp = ui.add(
+                            egui::Slider::new(&mut slider_val, RAM_SLIDER_MIN_MB..=RAM_SLIDER_MAX_MB)
+                                .step_by(RAM_SLIDER_STEP_MB as f64)
+                                .custom_formatter(|v, _| format!("{:.0} MB", v)),
+                        );
+                        if resp.changed() {
+                            save_inst_ram = Some(Some(slider_val));
+                        }
+                        if slider_val >= 1024 {
+                            ui.label(
+                                RichText::new(format!("({:.1} GB)", slider_val as f64 / 1024.0))
+                                    .size(11.5)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(format!("Using global default ({global_effective} MB)"))
+                                .size(11.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                });
+
+                let effective = if override_enabled {
+                    slider_val
+                } else {
+                    global_effective
+                };
+                for warn in ram_advisory_warnings(effective, self.system_mem.total_mb, has_shaders) {
+                    ui.label(
+                        RichText::new(format!("⚠ {warn}"))
+                            .size(11.0)
+                            .color(theme::WARN_AMBER),
+                    );
+                }
+            });
+
+        if let Some(new_val) = save_inst_ram {
+            if let Some(slot) = self.instances.iter_mut().find(|i| i.id == active.id) {
+                slot.max_heap_mb_override = new_val;
+                let _ = save_instance(&self.paths, slot);
+            }
+        }
+
         // High-contrast segmented tab bar
         egui::Frame::new()
             .fill(theme::BG_INPUT)
@@ -2580,6 +2657,69 @@ impl LeptonApp {
                 && ui.button("Sign in with Microsoft (Device Code)").clicked()
             {
                 self.start_microsoft_login(ctx.clone());
+            }
+        });
+
+        // Global RAM Slider (soft <1 GB default, no hard 1024 MB cap)
+        theme::card_frame().show(ui, |ui| {
+            let (_, rec_max) = recommended_heap_mb(self.system_mem.total_mb);
+            let mut global_mb = self.config.global_ram_mb.unwrap_or(rec_max);
+            let has_shaders = !self.installed_shaders.is_empty();
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Memory Allocation (Global RAM)")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::TEXT_BRIGHT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.config.global_ram_mb.is_some()
+                        && theme::secondary_button(ui, "Reset to <1 GB Default").clicked()
+                    {
+                        self.config.global_ram_mb = None;
+                        let _ = save_config(&self.paths, &self.config);
+                        global_mb = rec_max;
+                    }
+                });
+            });
+
+            ui.label(
+                RichText::new(
+                    "Defaults stay under 1 GB for lightweight play. Slide freely up to 16 GB for heavy modpacks or shaders (no hard cap).",
+                )
+                .size(12.0)
+                .color(theme::TEXT_MUTED),
+            );
+
+            ui.horizontal(|ui| {
+                let slider_resp = ui.add(
+                    egui::Slider::new(&mut global_mb, RAM_SLIDER_MIN_MB..=RAM_SLIDER_MAX_MB)
+                        .step_by(RAM_SLIDER_STEP_MB as f64)
+                        .custom_formatter(|v, _| format!("{:.0} MB", v)),
+                );
+                if slider_resp.changed() {
+                    self.config.global_ram_mb = Some(global_mb);
+                    let _ = save_config(&self.paths, &self.config);
+                }
+                let gb_label = if self.config.global_ram_mb.is_none() {
+                    format!("{global_mb} MB (soft <1 GB default)")
+                } else {
+                    format!("{global_mb} MB ({:.2} GB)", global_mb as f64 / 1024.0)
+                };
+                ui.label(
+                    RichText::new(gb_label)
+                        .size(12.0)
+                        .color(theme::ACCENT_CYAN),
+                );
+            });
+
+            for warn in ram_advisory_warnings(global_mb, self.system_mem.total_mb, has_shaders) {
+                ui.label(
+                    RichText::new(format!("⚠ {warn}"))
+                        .size(11.5)
+                        .color(theme::WARN_AMBER),
+                );
             }
         });
 

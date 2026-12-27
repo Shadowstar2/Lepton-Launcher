@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::fabric::{build_classpath, merge_and_dedup_libraries_for, FabricClient};
 use crate::jvm::{
-    assemble_launch_arguments, build_jvm_settings, detect_system_memory, probe_java_version,
-    resolve_java_executable, LAUNCHER_BRAND,
+    assemble_launch_arguments, build_jvm_settings_with_overrides, detect_system_memory,
+    probe_java_version, resolve_java_executable, LAUNCHER_BRAND,
 };
 use crate::modrinth::{curated_stack_for_loader, ModrinthClient};
 use crate::mojang::{
@@ -128,6 +128,7 @@ pub fn default_instance(paths: &LeptonPaths, mc_version: &str) -> InstanceConfig
         mods,
         last_played: None,
         total_playtime: 0,
+        max_heap_mb_override: None,
     }
 }
 
@@ -170,6 +171,7 @@ pub fn create_instance(
         mods,
         last_played: None,
         total_playtime: 0,
+        max_heap_mb_override: None,
     };
     save_instance(paths, &inst)?;
     Ok(inst)
@@ -268,6 +270,7 @@ pub async fn prepare_full_boot_spec<F>(
     paths: &LeptonPaths,
     instance: &mut InstanceConfig,
     session: &AccountSession,
+    global_ram_mb: Option<u64>,
     danger_zone: &DangerZoneConfig,
     on_stage: F,
 ) -> Result<LaunchSpec>
@@ -285,7 +288,13 @@ where
     })?;
 
     let mem = detect_system_memory();
-    let jvm = build_jvm_settings(danger_zone, java_major, mem.total_mb)?;
+    let jvm = build_jvm_settings_with_overrides(
+        danger_zone,
+        global_ram_mb,
+        instance.max_heap_mb_override,
+        java_major,
+        mem.total_mb,
+    )?;
 
     let os_name = current_mojang_os_name();
     let os_arch = current_mojang_os_arch();
@@ -473,7 +482,13 @@ pub fn build_launch_spec(
     let mem = detect_system_memory();
     let java_exec = resolve_java_executable(danger_zone);
     let java_major = probe_java_version(&java_exec).unwrap_or(21);
-    let jvm = build_jvm_settings(danger_zone, java_major, mem.total_mb)?;
+    let jvm = build_jvm_settings_with_overrides(
+        danger_zone,
+        None,
+        instance.max_heap_mb_override,
+        java_major,
+        mem.total_mb,
+    )?;
 
     let main_class = match instance.loader {
         ModLoader::Vanilla => "net.minecraft.client.main.Main".to_string(),

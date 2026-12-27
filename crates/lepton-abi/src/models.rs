@@ -216,6 +216,9 @@ pub struct InstanceConfig {
     pub last_played: Option<u64>,
     #[serde(default)]
     pub total_playtime: u64,
+    /// Optional per-instance max heap override in MB (`-Xmx`), overriding the global RAM slider.
+    #[serde(default)]
+    pub max_heap_mb_override: Option<u64>,
 }
 
 /// Host memory snapshot used for safe heap tuning and Danger Zone validation.
