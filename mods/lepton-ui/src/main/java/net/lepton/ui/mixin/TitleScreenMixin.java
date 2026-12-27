@@ -239,7 +239,8 @@ public abstract class TitleScreenMixin extends Screen {
         int pillY = 14;
         LeptonTheme.drawRoundedBox(ctx, pillX, pillY, pillW, pillH, LeptonTheme.BG_PILL, LeptonTheme.BORDER_SUBTLE);
         ctx.fill(pillX + pillPadX, pillY + 9, pillX + pillPadX + 6, pillY + 15, LeptonTheme.ACCENT_CYAN);
-        ctx.drawTextWithShadow(
+        LeptonTheme.drawTextWithShadow(
+                ctx,
                 this.textRenderer,
                 Text.literal(username),
                 pillX + pillPadX + 12,
@@ -252,7 +253,8 @@ public abstract class TitleScreenMixin extends Screen {
         int brandTopY = this.height / 2 - 96;
         int iconX = this.width / 2 - iconSize / 2;
         lepton$drawLogo(ctx, iconX, brandTopY, iconSize);
-        ctx.drawCenteredTextWithShadow(
+        LeptonTheme.drawCenteredTextWithShadow(
+                ctx,
                 this.textRenderer,
                 Text.literal("LEPTON"),
                 this.width / 2,
@@ -274,7 +276,8 @@ public abstract class TitleScreenMixin extends Screen {
 
         // Minimal centered bottom footer (no copyright sprawl).
         String footer = "Lepton \u2022 Minecraft " + this.lepton$cachedVersion + " (Fabric)";
-        ctx.drawCenteredTextWithShadow(
+        LeptonTheme.drawCenteredTextWithShadow(
+                ctx,
                 this.textRenderer,
                 Text.literal(footer),
                 this.width / 2,

@@ -1,10 +1,18 @@
 package net.lepton.ui;
 
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gui.DrawContext;
+import net.minecraft.text.Text;
+
+import java.lang.reflect.Method;
+import java.util.HashSet;
+import java.util.Set;
 
 /**
- * Shared Lepton Launcher dark-mode palette and lightweight rounded drawing helpers.
- * Zero external UI library dependencies.
+ * Shared Lepton Launcher dark-mode palette, rounded drawing helpers, and
+ * return-type-agnostic {@link DrawContext} text wrappers for cross-version
+ * compatibility across Minecraft 1.21.4 (int), 1.21.6+, and 1.21.11+ (void).
  */
 public final class LeptonTheme {
     // Core dark surfaces (#161920, #1E222B)
@@ -29,6 +37,9 @@ public final class LeptonTheme {
     // Panorama darkening scrim
     public static final int SCRIM_TOP = 0x990A0D12;
     public static final int SCRIM_BOTTOM = 0xCC0F1115;
+
+    private static volatile boolean textMethodResolved = false;
+    private static volatile Method drawTextWithShadowMethod = null;
 
     private LeptonTheme() {}
 
@@ -63,5 +74,90 @@ public final class LeptonTheme {
         ctx.fill(x2 - 2, y + 1, x2 - 1, y + 2, borderColor);
         ctx.fill(x + 1, y2 - 2, x + 2, y2 - 1, borderColor);
         ctx.fill(x2 - 2, y2 - 2, x2 - 1, y2 - 1, borderColor);
+    }
+
+    /**
+     * Return-type-agnostic wrapper for {@code DrawContext.drawTextWithShadow(TextRenderer, Text, int, int, int)}
+     * ({@code method_27535}), avoiding {@code NoSuchMethodError} when the return type changed from
+     * {@code int} (1.21.4) to {@code void} (1.21.6+ / 1.21.11+).
+     */
+    public static void drawTextWithShadow(
+            DrawContext ctx,
+            TextRenderer tr,
+            Text text,
+            int x,
+            int y,
+            int color
+    ) {
+        if (!textMethodResolved) {
+            resolveDrawTextMethod();
+        }
+        Method m = drawTextWithShadowMethod;
+        if (m != null) {
+            try {
+                m.invoke(ctx, tr, text, x, y, color);
+            } catch (Throwable ignored) {
+                // Keep rendering if a future release alters internal text drawing.
+            }
+        }
+    }
+
+    /**
+     * Return-type-agnostic centered text helper built directly on {@link #drawTextWithShadow}.
+     */
+    public static void drawCenteredTextWithShadow(
+            DrawContext ctx,
+            TextRenderer tr,
+            Text text,
+            int centerX,
+            int y,
+            int color
+    ) {
+        int x = centerX - tr.getWidth(text) / 2;
+        drawTextWithShadow(ctx, tr, text, x, y, color);
+    }
+
+    private static synchronized void resolveDrawTextMethod() {
+        if (textMethodResolved) {
+            return;
+        }
+        textMethodResolved = true;
+
+        Set<String> candidateNames = new HashSet<>();
+        candidateNames.add("method_27535");
+        candidateNames.add("drawTextWithShadow");
+        try {
+            var resolver = FabricLoader.getInstance().getMappingResolver();
+            candidateNames.add(resolver.mapMethodName(
+                    "intermediary",
+                    "net.minecraft.class_332",
+                    "method_27535",
+                    "(Lnet/minecraft/class_327;Lnet/minecraft/class_2561;III)I"
+            ));
+            candidateNames.add(resolver.mapMethodName(
+                    "intermediary",
+                    "net.minecraft.class_332",
+                    "method_27535",
+                    "(Lnet/minecraft/class_327;Lnet/minecraft/class_2561;III)V"
+            ));
+        } catch (Throwable ignored) {
+        }
+
+        // First match by candidate name + exact parameter types (ignoring return type completely).
+        for (Method m : DrawContext.class.getMethods()) {
+            if (candidateNames.contains(m.getName()) && matchesDrawTextParams(m.getParameterTypes())) {
+                drawTextWithShadowMethod = m;
+                return;
+            }
+        }
+    }
+
+    private static boolean matchesDrawTextParams(Class<?>[] p) {
+        return p.length == 5
+                && p[0] == TextRenderer.class
+                && p[1] == Text.class
+                && p[2] == int.class
+                && p[3] == int.class
+                && p[4] == int.class;
     }
 }

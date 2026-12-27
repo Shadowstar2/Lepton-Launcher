@@ -84,7 +84,7 @@ public final class LeptonButton {
             drawIcon(ctx, cx, cy, fg);
         } else {
             int textY = y + (height - tr.fontHeight) / 2 + 1;
-            ctx.drawCenteredTextWithShadow(tr, Text.literal(label), x + width / 2, textY, fg);
+            LeptonTheme.drawCenteredTextWithShadow(ctx, tr, Text.literal(label), x + width / 2, textY, fg);
         }
     }
 
