@@ -852,12 +852,94 @@ impl LeptonApp {
                         .fill(card_bg)
                         .stroke(egui::Stroke::new(1.0_f32, card_border))
                         .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
-                        .inner_margin(egui::Margin::symmetric(10, 9))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 6.0;
 
-                            // Top row inside card: compact mode label + sleek pill toggle switch.
+                            if dev_on {
+                                // Single unified offline dev identity.
+                                let resp = theme::styled_text_edit(
+                                    ui,
+                                    &mut self.config.developer_username,
+                                    "Username",
+                                    ui.available_width(),
+                                );
+                                if resp.changed() {
+                                    let clamped: String = self
+                                        .config
+                                        .developer_username
+                                        .chars()
+                                        .take(16)
+                                        .collect();
+                                    self.config.developer_username = clamped;
+                                    self.refresh_developer_session();
+                                }
+                                let name = self.config.developer_username.trim();
+                                if !name.is_empty() {
+                                    let full_uuid = offline_uuid(name).to_string();
+                                    ui.label(
+                                        RichText::new(full_uuid)
+                                            .size(8.4)
+                                            .monospace()
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                }
+                            } else {
+                                // Sleek dark outlined Microsoft sign-in button / signed-in state.
+                                let mut sign_out = false;
+                                match &self.session {
+                                    Some(s) if s.mode == AuthMode::Microsoft => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("●")
+                                                    .size(9.5)
+                                                    .color(theme::OK_GREEN),
+                                            );
+                                            ui.label(
+                                                RichText::new(&s.username)
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(theme::TEXT_BRIGHT),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if theme::secondary_button(ui, "Sign out")
+                                                        .clicked()
+                                                    {
+                                                        sign_out = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                    _ => {
+                                        let width = ui.available_width();
+                                        if theme::outline_accent_button(
+                                            ui,
+                                            "Sign in with Microsoft",
+                                            width,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.start_microsoft_login(ctx.clone());
+                                        }
+                                    }
+                                }
+                                if sign_out {
+                                    let _ = self.token_store.clear();
+                                    self.session = None;
+                                }
+                            }
+
+                            // Subtle divider above Developer Mode toggle row.
+                            let (div_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 1.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(div_rect, 0.0, theme::BORDER_SUBTLE);
+
                             ui.horizontal(|ui| {
                                 let label_text = if dev_on {
                                     RichText::new("Developer Mode")
@@ -887,87 +969,6 @@ impl LeptonApp {
                                     },
                                 );
                             });
-
-                            if dev_on {
-                                // Single unified offline dev identity (no duplicate account box).
-                                let resp = theme::styled_text_edit(
-                                    ui,
-                                    &mut self.config.developer_username,
-                                    "Username",
-                                    ui.available_width(),
-                                );
-                                if resp.changed() {
-                                    let clamped: String = self
-                                        .config
-                                        .developer_username
-                                        .chars()
-                                        .take(16)
-                                        .collect();
-                                    self.config.developer_username = clamped;
-                                    self.refresh_developer_session();
-                                }
-                                let name = self.config.developer_username.trim();
-                                if !name.is_empty() {
-                                    let full_uuid = offline_uuid(name).to_string();
-                                    ui.label(
-                                        RichText::new(full_uuid)
-                                            .size(8.4)
-                                            .monospace()
-                                            .color(theme::TEXT_MUTED),
-                                    );
-                                }
-                            } else {
-                                // Microsoft account state inside the same unified footer card.
-                                let mut sign_out = false;
-                                match &self.session {
-                                    Some(s) if s.mode == AuthMode::Microsoft => {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("●")
-                                                    .size(9.5)
-                                                    .color(theme::OK_GREEN),
-                                            );
-                                            ui.label(
-                                                RichText::new(&s.username).size(12.0).strong(),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if theme::secondary_button(ui, "Sign out")
-                                                        .clicked()
-                                                    {
-                                                        sign_out = true;
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    }
-                                    _ => {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("Sign in with Microsoft")
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(Color32::from_rgb(10, 14, 20)),
-                                                )
-                                                .fill(theme::ACCENT_CYAN)
-                                                .corner_radius(egui::CornerRadius::same(
-                                                    theme::RADIUS_CONTROL,
-                                                ))
-                                                .min_size(egui::vec2(ui.available_width(), 28.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.start_microsoft_login(ctx.clone());
-                                        }
-                                    }
-                                }
-                                if sign_out {
-                                    let _ = self.token_store.clear();
-                                    self.session = None;
-                                }
-                            }
                         });
 
                     ui.add_space(4.0);
@@ -1297,67 +1298,50 @@ impl LeptonApp {
             ui.add_space(6.0);
             ui.label(RichText::new("Icon").size(12.0).color(theme::TEXT_MUTED));
             ui.horizontal(|ui| {
-                for (icon_key, label) in [("lepton", "Lepton"), ("grass", "Grass Block")] {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for (icon_key, tooltip) in [("lepton", "Lepton"), ("grass", "Grass Block")] {
                     let selected = self.new_instance.icon == icon_key;
-                    let fill = if selected {
-                        Color32::from_rgb(20, 44, 62)
-                    } else {
-                        theme::BG_HOVER
-                    };
-                    let border = if selected {
-                        theme::ACCENT_CYAN
-                    } else {
-                        theme::BORDER_BUTTON
-                    };
                     let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(146.0, 42.0),
+                        egui::vec2(44.0, 44.0),
                         egui::Sense::click(),
                     );
                     if resp.clicked() {
                         self.new_instance.icon = icon_key.to_string();
                     }
-                    let bg = if resp.hovered() && !selected {
-                        theme::BG_BTN_HOVER
+                    let bg = if selected || resp.hovered() {
+                        Color32::from_rgb(30, 41, 59) // #1E293B
                     } else {
-                        fill
+                        theme::BG_CARD // #161920
+                    };
+                    let stroke = if selected {
+                        egui::Stroke::new(1.5_f32, theme::ACCENT_CYAN)
+                    } else {
+                        egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
                     };
                     ui.painter().rect(
                         rect,
                         egui::CornerRadius::same(theme::RADIUS_CONTROL),
                         bg,
-                        egui::Stroke::new(1.0_f32, border),
+                        stroke,
                         egui::StrokeKind::Inside,
                     );
-                    let img_rect = egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + 8.0, rect.center().y - 13.0),
-                        egui::vec2(26.0, 26.0),
-                    );
+                    let img_rect = rect.shrink(7.0);
                     if icon_key == "grass" {
                         ui.put(
                             img_rect,
                             egui::Image::new(&self.grass_icon_texture)
-                                .fit_to_exact_size(egui::vec2(26.0, 26.0))
+                                .fit_to_exact_size(egui::vec2(30.0, 30.0))
                                 .corner_radius(egui::CornerRadius::same(5)),
                         );
                     } else if let Some(ref tex) = self.logo_texture {
                         ui.put(
                             img_rect,
                             egui::Image::new(tex)
-                                .fit_to_exact_size(egui::vec2(26.0, 26.0))
+                                .fit_to_exact_size(egui::vec2(30.0, 30.0))
                                 .corner_radius(egui::CornerRadius::same(5)),
                         );
                     }
-                    ui.painter().text(
-                        egui::pos2(rect.left() + 44.0, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        label,
-                        egui::FontId::proportional(13.0),
-                        if selected {
-                            theme::TEXT_BRIGHT
-                        } else {
-                            theme::TEXT_PRIMARY
-                        },
-                    );
+                    let _ = resp.on_hover_text(tooltip);
                 }
             });
 

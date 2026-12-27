@@ -239,6 +239,40 @@ pub fn pill_select_button(ui: &mut egui::Ui, selected: bool, label: &str) -> egu
     ui.add(btn)
 }
 
+/// Sleek dark outlined action button (`#1A2230` fill, cyan border brightening on hover, `#F1F5F9` text).
+pub fn outline_accent_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Response {
+    let desired = egui::vec2(width, 32.0_f32);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let bg = if hovered {
+            Color32::from_rgb(30, 41, 59) // #1E293B
+        } else {
+            Color32::from_rgb(26, 34, 48) // #1A2230
+        };
+        let border = if hovered {
+            Color32::from_rgb(103, 212, 255)
+        } else {
+            Color32::from_rgb(42, 126, 168)
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(RADIUS_CONTROL),
+            bg,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(12.0),
+            TEXT_INPUT,
+        );
+    }
+    response
+}
+
 /// Ghost button with muted red tint on hover only (never a bright white box).
 pub fn ghost_danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let desired = egui::vec2(66.0_f32, 26.0_f32);
