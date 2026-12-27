@@ -28,8 +28,9 @@ use lepton_core::jvm::{
 use lepton_core::local_import::{import_local_content_detailed, LocalImportSummary};
 use lepton_core::modrinth::{
     delete_installed_mod, delete_installed_resource_pack, delete_installed_shader,
-    filename_matches_slug, list_installed_mods, list_installed_resource_packs,
-    list_installed_shaders, match_installed_file, parse_mod_display_info, toggle_mod_enabled,
+    filename_matches_slug, is_optional_stack_mod_unavailable, list_installed_mods,
+    list_installed_resource_packs, list_installed_shaders, match_installed_file,
+    parse_mod_display_info, read_mod_jar_metadata, toggle_mod_enabled,
     toggle_resource_pack_enabled, toggle_shader_enabled, InstallOutcome, ModrinthClient,
 };
 use lepton_core::mojang::MojangClient;
@@ -75,6 +76,13 @@ struct SavedSkinPreview {
     height: u32,
     sheet_tex: TextureHandle,
     front_tex: Option<TextureHandle>,
+}
+
+struct CachedInstalledModMeta {
+    name: Option<String>,
+    version: Option<String>,
+    authors: Vec<String>,
+    icon: Option<TextureHandle>,
 }
 
 enum WorkerEvent {
@@ -131,6 +139,7 @@ enum WorkerEvent {
         count: usize,
         total: usize,
         failures: Vec<String>,
+        skipped: Vec<String>,
     },
     LaunchProgress {
         label: String,
@@ -198,6 +207,7 @@ pub struct LeptonApp {
 
     // Mod Browser & Installed Mods state
     installed_mods: Vec<InstalledModEntry>,
+    installed_mod_meta: HashMap<String, CachedInstalledModMeta>,
     mod_search_query: String,
     mod_search_results: Vec<ModSearchHit>,
     mod_search_loading: bool,
@@ -370,6 +380,7 @@ impl LeptonApp {
             manifest_versions: Vec::new(),
             manifest_loading: false,
             installed_mods,
+            installed_mod_meta: HashMap::new(),
             mod_search_query: String::new(),
             mod_search_results: Vec::new(),
             mod_search_loading: false,
@@ -668,14 +679,22 @@ impl LeptonApp {
                     count,
                     total,
                     failures,
+                    skipped,
                 } => {
                     self.busy_label = None;
                     self.reload_installed_mods();
-                    if failures.is_empty() {
+                    if failures.is_empty() && skipped.is_empty() {
                         let msg = format!(
                             "Optimization stack synced: {count}/{total} verified & cached"
                         );
                         self.mod_notice = Some((msg.clone(), theme::OK_GREEN));
+                        self.status_line = msg;
+                    } else if failures.is_empty() {
+                        let note = skipped.join(", ");
+                        let msg = format!(
+                            "Optimization stack synced: {count}/{total} installed ({note} skipped — no compatible build yet)"
+                        );
+                        self.mod_notice = Some((msg.clone(), theme::TEXT_MUTED));
                         self.status_line = msg;
                     } else {
                         let detail = failures.join(" | ");
@@ -1412,20 +1431,26 @@ impl LeptonApp {
                 .iter()
                 .filter(|m| m.status == lepton_abi::ModStatus::Verified)
                 .count();
+            let skipped: Vec<String> = mods
+                .iter()
+                .filter(|m| is_optional_stack_mod_unavailable(m))
+                .map(|m| m.slug.clone())
+                .collect();
             let failures: Vec<String> = mods
                 .iter()
-                .filter(|m| m.status != lepton_abi::ModStatus::Verified)
+                .filter(|m| {
+                    m.status != lepton_abi::ModStatus::Verified
+                        && !is_optional_stack_mod_unavailable(m)
+                })
                 .map(|m| {
                     format!(
                         "{}: {}",
                         m.slug,
-                        m.message
-                            .as_deref()
-                            .unwrap_or("unresolved")
+                        m.message.as_deref().unwrap_or("unresolved")
                     )
                 })
                 .collect();
-            let total = mods.len();
+            let total = mods.len().saturating_sub(skipped.len());
             inst.mods = mods;
             let _ = save_instance(&paths, &inst);
             let _ = tx.send(WorkerEvent::InstanceUpdated(inst));
@@ -1433,6 +1458,7 @@ impl LeptonApp {
                 count,
                 total,
                 failures,
+                skipped,
             });
             ctx.request_repaint();
         });
@@ -3198,89 +3224,177 @@ impl LeptonApp {
         let game_dir = PathBuf::from(&active.game_dir);
 
         for entry in &self.installed_mods {
-            let (display_name, version) = parse_mod_display_info(&entry.file_name);
+            let cache_key = installed_mod_cache_key(entry);
+            if !self.installed_mod_meta.contains_key(&cache_key) {
+                let meta = load_installed_mod_meta(ctx, &entry.path, &cache_key);
+                self.installed_mod_meta.insert(cache_key.clone(), meta);
+            }
+            let cached = self.installed_mod_meta.get(&cache_key);
+            let (fallback_name, fallback_ver) = parse_mod_display_info(&entry.file_name);
+            let display_name = cached
+                .and_then(|m| m.name.clone())
+                .unwrap_or(fallback_name);
+            let version = cached
+                .and_then(|m| m.version.clone())
+                .or(fallback_ver);
+            let authors_line = cached
+                .filter(|m| !m.authors.is_empty())
+                .map(|m| format!("by {}", m.authors.join(", ")));
+            let icon_tex = cached.and_then(|m| m.icon.clone());
+
             theme::mod_row_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let mut enabled = entry.enabled;
-                    if theme::toggle_switch(ui, &mut enabled, theme::ACCENT_CYAN)
-                        .on_hover_text(if entry.enabled {
-                            "Disable mod"
-                        } else {
-                            "Enable mod"
-                        })
-                        .changed()
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Render right-side controls first so Uninstall is never clipped at narrow widths.
+                    if theme::uninstall_button(ui, "Uninstall", 78.0)
+                        .on_hover_text(&entry.file_name)
+                        .clicked()
                     {
-                        toggle_name = Some(entry.file_name.clone());
+                        uninstall_target = Some((display_name.clone(), entry.file_name.clone()));
                     }
 
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
 
-                    let name_color = if entry.enabled {
-                        theme::TEXT_BRIGHT
-                    } else {
-                        theme::TEXT_DIM
-                    };
-                    ui.label(
-                        RichText::new(&display_name)
-                            .size(13.5)
-                            .strong()
-                            .color(name_color),
-                    )
-                    .on_hover_text(&entry.file_name);
-
-                    if let Some(ref ver) = version {
-                        theme::pill_frame(
-                            Color32::from_rgb(20, 24, 32),
-                            theme::BORDER_SUBTLE,
+                    let (status_txt, status_bg, status_border, status_col) = if entry.enabled {
+                        (
+                            "Enabled",
+                            Color32::from_rgb(16, 42, 34),
+                            Color32::from_rgb(38, 120, 92),
+                            theme::OK_GREEN,
                         )
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(ver)
-                                    .size(11.0)
-                                    .monospace()
-                                    .color(theme::TEXT_MUTED),
-                            );
-                        });
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::uninstall_button(ui, "Uninstall", 82.0)
-                            .on_hover_text(&entry.file_name)
-                            .clicked()
-                        {
-                            uninstall_target = Some((display_name.clone(), entry.file_name.clone()));
-                        }
-
-                        ui.add_space(4.0);
-
-                        let (status_txt, status_bg, status_border, status_col) = if entry.enabled {
-                            (
-                                "Enabled",
-                                Color32::from_rgb(16, 42, 34),
-                                Color32::from_rgb(38, 120, 92),
-                                theme::OK_GREEN,
-                            )
-                        } else {
-                            (
-                                "Disabled",
-                                Color32::from_rgb(44, 35, 18),
-                                Color32::from_rgb(122, 92, 36),
-                                theme::WARN_AMBER,
-                            )
-                        };
-                        theme::pill_frame(status_bg, status_border).show(ui, |ui| {
-                            ui.label(RichText::new(status_txt).size(10.5).color(status_col));
-                        });
-
-                        ui.add_space(6.0);
-
-                        ui.label(
-                            RichText::new(format_file_size(entry.size_bytes))
-                                .size(11.5)
-                                .color(theme::TEXT_DIM),
-                        );
+                    } else {
+                        (
+                            "Disabled",
+                            Color32::from_rgb(44, 35, 18),
+                            Color32::from_rgb(122, 92, 36),
+                            theme::WARN_AMBER,
+                        )
+                    };
+                    theme::pill_frame(status_bg, status_border).show(ui, |ui| {
+                        ui.label(RichText::new(status_txt).size(10.5).color(status_col));
                     });
+
+                    ui.add_space(6.0);
+
+                    ui.label(
+                        RichText::new(format_file_size(entry.size_bytes))
+                            .size(11.5)
+                            .color(theme::TEXT_DIM),
+                    );
+
+                    ui.add_space(8.0);
+
+                    // Remaining space holds toggle, 32×32 icon, name/version, and authors.
+                    let left_w = ui.available_width().max(80.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, 36.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let mut enabled = entry.enabled;
+                            if theme::toggle_switch(ui, &mut enabled, theme::ACCENT_CYAN)
+                                .on_hover_text(if entry.enabled {
+                                    "Disable mod"
+                                } else {
+                                    "Enable mod"
+                                })
+                                .changed()
+                            {
+                                toggle_name = Some(entry.file_name.clone());
+                            }
+
+                            ui.add_space(6.0);
+
+                            if let Some(ref tex) = icon_tex {
+                                ui.add(
+                                    egui::Image::new(tex)
+                                        .fit_to_exact_size(egui::vec2(32.0, 32.0))
+                                        .corner_radius(egui::CornerRadius::same(6)),
+                                );
+                            } else {
+                                let (m_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(32.0, 32.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect(
+                                    m_rect,
+                                    egui::CornerRadius::same(6),
+                                    theme::BG_HOVER,
+                                    egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    m_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    mod_monogram(&display_name),
+                                    egui::FontId::proportional(11.5),
+                                    theme::TEXT_MUTED,
+                                );
+                            }
+
+                            ui.add_space(6.0);
+
+                            let text_max_w = ui.available_width().max(60.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(text_max_w, 34.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.horizontal(|ui| {
+                                        let name_color = if entry.enabled {
+                                            theme::TEXT_BRIGHT
+                                        } else {
+                                            theme::TEXT_DIM
+                                        };
+                                        let ver_reserve = if version.is_some() { 96.0 } else { 8.0 };
+                                        let max_chars =
+                                            ((text_max_w - ver_reserve).max(48.0) / 7.2) as usize;
+                                        let short_name =
+                                            truncate_label(&display_name, max_chars.max(10));
+                                        ui.label(
+                                            RichText::new(short_name)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(name_color),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{display_name}\n{}",
+                                            entry.file_name
+                                        ));
+
+                                        if let Some(ref ver) = version {
+                                            let short_ver = truncate_label(ver, 16);
+                                            theme::pill_frame(
+                                                Color32::from_rgb(20, 24, 32),
+                                                theme::BORDER_SUBTLE,
+                                            )
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(short_ver)
+                                                        .size(10.5)
+                                                        .monospace()
+                                                        .color(theme::TEXT_MUTED),
+                                                );
+                                            });
+                                        }
+                                    });
+
+                                    if let Some(ref by) = authors_line {
+                                        let max_author_chars =
+                                            (text_max_w.max(60.0) / 6.2) as usize;
+                                        ui.label(
+                                            RichText::new(truncate_label(
+                                                by,
+                                                max_author_chars.max(14),
+                                            ))
+                                            .size(11.0)
+                                            .color(theme::TEXT_DIM),
+                                        )
+                                        .on_hover_text(by);
+                                    }
+                                },
+                            );
+                        },
+                    );
                 });
             });
         }
@@ -5067,6 +5181,61 @@ fn load_saved_skin_preview(
         sheet_tex,
         front_tex,
     })
+}
+
+fn installed_mod_cache_key(entry: &InstalledModEntry) -> String {
+    let base_name = entry
+        .file_name
+        .strip_suffix(".disabled")
+        .unwrap_or(&entry.file_name);
+    let mtime = std::fs::metadata(&entry.path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{base_name}:{}:{mtime}", entry.size_bytes)
+}
+
+fn load_installed_mod_meta(
+    ctx: &egui::Context,
+    jar_path: &str,
+    cache_key: &str,
+) -> CachedInstalledModMeta {
+    let meta = read_mod_jar_metadata(std::path::Path::new(jar_path));
+    let icon = meta.icon_png.as_deref().and_then(|bytes| {
+        let img = image::load_from_memory(bytes).ok()?;
+        let resized = img
+            .resize_exact(32, 32, image::imageops::FilterType::Triangle)
+            .into_rgba8();
+        let ci = egui::ColorImage::from_rgba_unmultiplied([32, 32], resized.as_raw());
+        Some(ctx.load_texture(
+            format!("installed_mod_icon_{cache_key}"),
+            ci,
+            TextureOptions::LINEAR,
+        ))
+    });
+    CachedInstalledModMeta {
+        name: meta.name,
+        version: meta.version,
+        authors: meta.authors,
+        icon,
+    }
+}
+
+fn mod_monogram(name: &str) -> String {
+    let letters: String = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(2)
+        .filter_map(|w| w.chars().next())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if letters.is_empty() {
+        "M".to_string()
+    } else {
+        letters
+    }
 }
 
 fn truncate_label(text: &str, max_chars: usize) -> String {

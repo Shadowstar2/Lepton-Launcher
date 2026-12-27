@@ -7,12 +7,197 @@ use serde::Deserialize;
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha512;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
+use zip::ZipArchive;
 
 use crate::paths::LeptonPaths;
 
 const MODRINTH_API_BASE: &str = "https://api.modrinth.com/v2";
+const MAX_MOD_ICON_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Extracted display metadata and optional icon bytes from a mod JAR's
+/// `fabric.mod.json` (or legacy `mcmod.info` fallback).
+#[derive(Debug, Clone, Default)]
+pub struct ModJarMetadata {
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub authors: Vec<String>,
+    pub icon_png: Option<Vec<u8>>,
+}
+
+/// Returns `true` when an optional optimization-stack mod (currently `modernfix`)
+/// simply lacks a compatible Modrinth build for the target Minecraft version.
+pub fn is_optional_stack_mod_unavailable(entry: &ResolvedMod) -> bool {
+    entry.slug.eq_ignore_ascii_case("modernfix") && entry.status == ModStatus::Incompatible
+}
+
+fn read_zip_bytes_limited(archive: &mut ZipArchive<File>, entry_path: &str, max_bytes: u64) -> Option<Vec<u8>> {
+    let clean = entry_path.trim().trim_start_matches('/').trim_start_matches("./");
+    if clean.is_empty() {
+        return None;
+    }
+    let file = archive.by_name(clean).ok()?;
+    if file.size() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(file.size().min(65536) as usize);
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
+        None
+    } else {
+        Some(buf)
+    }
+}
+
+fn read_zip_text(archive: &mut ZipArchive<File>, entry_path: &str) -> Option<String> {
+    let bytes = read_zip_bytes_limited(archive, entry_path, 512 * 1024)?;
+    String::from_utf8(bytes).ok()
+}
+
+fn parse_fabric_mod_json(raw: &str) -> (ModJarMetadata, Option<String>) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return (ModJarMetadata::default(), None);
+    };
+    let name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let version = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("${"))
+        .map(str::to_string);
+    let authors = val
+        .get("authors")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item.get("name").and_then(|n| n.as_str()))
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let icon_path = match val.get("icon") {
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(serde_json::Value::Object(map)) => ["32", "64", "48", "128"]
+            .iter()
+            .find_map(|k| map.get(*k).and_then(|v| v.as_str()))
+            .or_else(|| map.values().find_map(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        _ => None,
+    };
+
+    (
+        ModJarMetadata {
+            name,
+            version,
+            authors,
+            icon_png: None,
+        },
+        icon_path,
+    )
+}
+
+fn parse_mcmod_info(raw: &str) -> (ModJarMetadata, Option<String>) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return (ModJarMetadata::default(), None);
+    };
+    let entry = val
+        .as_array()
+        .and_then(|arr| arr.first())
+        .or_else(|| {
+            val.get("modList")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+        });
+    let Some(obj) = entry else {
+        return (ModJarMetadata::default(), None);
+    };
+    let name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let version = obj
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("${"))
+        .map(str::to_string);
+    let authors = obj
+        .get("authorList")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let icon_path = obj
+        .get("logoFile")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    (
+        ModJarMetadata {
+            name,
+            version,
+            authors,
+            icon_png: None,
+        },
+        icon_path,
+    )
+}
+
+/// Reads `fabric.mod.json` (falling back to Legacy `mcmod.info`) and icon PNG bytes
+/// from a mod JAR on disk. Returns default empty metadata if unreadable.
+pub fn read_mod_jar_metadata(jar_path: &Path) -> ModJarMetadata {
+    let Ok(file) = File::open(jar_path) else {
+        return ModJarMetadata::default();
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return ModJarMetadata::default();
+    };
+
+    if let Some(raw) = read_zip_text(&mut archive, "fabric.mod.json") {
+        let (mut meta, icon_path) = parse_fabric_mod_json(&raw);
+        if let Some(ref p) = icon_path {
+            meta.icon_png = read_zip_bytes_limited(&mut archive, p, MAX_MOD_ICON_BYTES);
+        }
+        return meta;
+    }
+
+    if let Some(raw) = read_zip_text(&mut archive, "mcmod.info") {
+        let (mut meta, icon_path) = parse_mcmod_info(&raw);
+        if let Some(ref p) = icon_path {
+            meta.icon_png = read_zip_bytes_limited(&mut archive, p, MAX_MOD_ICON_BYTES);
+        }
+        return meta;
+    }
+
+    ModJarMetadata::default()
+}
 
 /// Client for searching, resolving, verifying, and hard-link caching Fabric mods via Modrinth.
 #[derive(Clone)]
@@ -1744,5 +1929,71 @@ mod tests {
             ),
             Some("custom-renamed-minimap.jar")
         );
+    }
+
+    #[test]
+    fn parses_fabric_mod_json_authors_and_icon_paths() {
+        let raw = r#"{
+            "schemaVersion": 1,
+            "name": "Sodium",
+            "version": "0.6.13+mc1.21.4",
+            "authors": ["JellySquid", {"name": "IMS212"}, "  "],
+            "icon": {"64": "assets/sodium/icon64.png", "32": "assets/sodium/icon32.png"}
+        }"#;
+        let (meta, icon) = parse_fabric_mod_json(raw);
+        assert_eq!(meta.name.as_deref(), Some("Sodium"));
+        assert_eq!(meta.version.as_deref(), Some("0.6.13+mc1.21.4"));
+        assert_eq!(meta.authors, vec!["JellySquid", "IMS212"]);
+        assert_eq!(icon.as_deref(), Some("assets/sodium/icon32.png"));
+
+        let legacy_raw = r#"[{"name": "Legacy Mod", "version": "${version}", "authorList": ["DevA", "DevB"], "logoFile": "/logo.png"}]"#;
+        let (lmeta, licon) = parse_mcmod_info(legacy_raw);
+        assert_eq!(lmeta.name.as_deref(), Some("Legacy Mod"));
+        assert_eq!(lmeta.version, None);
+        assert_eq!(lmeta.authors, vec!["DevA", "DevB"]);
+        assert_eq!(licon.as_deref(), Some("/logo.png"));
+    }
+
+    #[test]
+    fn reads_mod_jar_metadata_and_icon_from_zip() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "lepton-jar-meta-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("test.jar");
+        let file = File::create(&jar).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("fabric.mod.json", opts).unwrap();
+        zip.write_all(
+            br#"{"name":"Sample Mod","version":"1.2.3","authors":["Alice",{"name":"Bob"}],"icon":"assets/sample/icon.png"}"#,
+        )
+        .unwrap();
+        zip.start_file("assets/sample/icon.png", opts).unwrap();
+        zip.write_all(b"\x89PNG\r\n\x1a\nFAKE").unwrap();
+        zip.finish().unwrap();
+
+        let meta = read_mod_jar_metadata(&jar);
+        assert_eq!(meta.name.as_deref(), Some("Sample Mod"));
+        assert_eq!(meta.version.as_deref(), Some("1.2.3"));
+        assert_eq!(meta.authors, vec!["Alice", "Bob"]);
+        assert!(meta.icon_png.as_ref().is_some_and(|b| b.starts_with(b"\x89PNG")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn treats_incompatible_modernfix_as_optional_skip() {
+        let mut mf = ResolvedMod::pending("modernfix", "RAM & load-time optimizations");
+        mf.status = ModStatus::Incompatible;
+        assert!(is_optional_stack_mod_unavailable(&mf));
+
+        mf.status = ModStatus::Error;
+        assert!(!is_optional_stack_mod_unavailable(&mf));
+
+        let mut sodium = ResolvedMod::pending("sodium", "Rendering");
+        sodium.status = ModStatus::Incompatible;
+        assert!(!is_optional_stack_mod_unavailable(&sodium));
     }
 }
