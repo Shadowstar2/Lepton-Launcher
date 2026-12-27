@@ -20,10 +20,10 @@ use lepton_core::instance::{
     load_or_create_default_instance, prepare_full_boot_spec, save_config, save_instance,
 };
 use lepton_core::jvm::{
-    build_jvm_settings_with_overrides, detect_system_memory, probe_java_version,
-    ram_advisory_warnings, recommended_heap_mb, resolve_effective_heap_mb,
-    resolve_java_executable, validate_danger_zone, RAM_SLIDER_MAX_MB, RAM_SLIDER_MIN_MB,
-    RAM_SLIDER_STEP_MB,
+    apply_global_ram_slider, build_jvm_settings_with_overrides, detect_system_memory,
+    probe_java_version, ram_advisory_warnings, recommended_heap_mb, reset_global_ram_to_default,
+    resolve_effective_heap, resolve_java_executable, validate_danger_zone, RAM_SLIDER_MAX_MB,
+    RAM_SLIDER_MIN_MB, RAM_SLIDER_STEP_MB,
 };
 use lepton_core::local_import::{import_local_content_detailed, LocalImportSummary};
 use lepton_core::modrinth::{
@@ -3749,10 +3749,14 @@ impl LeptonApp {
                         .color(theme::TEXT_BRIGHT),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.config.global_ram_mb.is_some()
-                        && theme::secondary_button(ui, "Reset to Default").clicked()
-                    {
-                        self.config.global_ram_mb = None;
+                    let has_custom = self.config.global_ram_mb.is_some()
+                        || self.config.danger_zone.min_heap_mb_override.is_some()
+                        || self.config.danger_zone.max_heap_mb_override.is_some();
+                    if has_custom && theme::secondary_button(ui, "Reset to Default").clicked() {
+                        let (def_min, def_max) =
+                            reset_global_ram_to_default(&mut self.config, self.system_mem.total_mb);
+                        self.min_heap_input = def_min.to_string();
+                        self.max_heap_input = def_max.to_string();
                         let _ = save_config(&self.paths, &self.config);
                         global_mb = rec_max;
                     }
@@ -3778,7 +3782,10 @@ impl LeptonApp {
                     slider_w,
                 );
                 if slider_resp.changed() {
-                    self.config.global_ram_mb = Some(global_mb);
+                    let (derived_min, applied_max) =
+                        apply_global_ram_slider(&mut self.config, global_mb);
+                    self.min_heap_input = derived_min.to_string();
+                    self.max_heap_input = applied_max.to_string();
                     let _ = save_config(&self.paths, &self.config);
                 }
                 let gb_label = if self.config.global_ram_mb.is_none() {
@@ -3803,26 +3810,18 @@ impl LeptonApp {
             }
 
             let active_inst_override = self.active_instance().and_then(|i| i.max_heap_mb_override);
-            let (eff_min, eff_max) = resolve_effective_heap_mb(
+            let eff = resolve_effective_heap(
                 self.config.global_ram_mb,
                 active_inst_override,
                 &self.config.danger_zone,
                 self.system_mem.total_mb,
             );
-            let eff_source = if self.config.danger_zone.acknowledged
-                && self.config.danger_zone.max_heap_mb_override.is_some()
-            {
-                "Danger Zone override"
-            } else if active_inst_override.is_some() {
-                "active instance override"
-            } else if self.config.global_ram_mb.is_some() {
-                "global slider"
-            } else {
-                "default"
-            };
             ui.label(
                 RichText::new(format!(
-                    "Effective next launch: -Xms{eff_min}M -Xmx{eff_max}M ({eff_source})"
+                    "Effective next launch: -Xms{}M -Xmx{}M ({})",
+                    eff.min_mb,
+                    eff.max_mb,
+                    eff.source.label()
                 ))
                 .size(11.0)
                 .monospace()
@@ -3925,6 +3924,18 @@ impl LeptonApp {
                     )
                     .changed()
                 {
+                    if !self.config.danger_zone.acknowledged {
+                        self.config.danger_zone.min_heap_mb_override = None;
+                        self.config.danger_zone.max_heap_mb_override = None;
+                        let eff = resolve_effective_heap(
+                            self.config.global_ram_mb,
+                            self.active_instance().and_then(|i| i.max_heap_mb_override),
+                            &self.config.danger_zone,
+                            self.system_mem.total_mb,
+                        );
+                        self.min_heap_input = eff.min_mb.to_string();
+                        self.max_heap_input = eff.max_mb.to_string();
+                    }
                     let _ = save_config(&self.paths, &self.config);
                 }
 

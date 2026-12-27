@@ -1,6 +1,6 @@
 use lepton_abi::{
-    DangerZoneConfig, GcProfile, JvmSettings, JvmValidationReport, LeptonError, Result,
-    SystemMemoryInfo, TOTAL_MEMORY_BUDGET_MB,
+    DangerZoneConfig, GcProfile, JvmSettings, JvmValidationReport, LauncherConfig, LeptonError,
+    Result, SystemMemoryInfo, TOTAL_MEMORY_BUDGET_MB,
 };
 use std::collections::HashMap;
 use std::process::Command;
@@ -155,6 +155,92 @@ pub fn validate_danger_zone(
     report
 }
 
+/// Identifies which setting layer supplied the effective JVM heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeapSource {
+    DangerZoneOverride,
+    InstanceOverride,
+    GlobalSlider,
+    Default,
+}
+
+impl HeapSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            HeapSource::DangerZoneOverride => "override",
+            HeapSource::InstanceOverride => "instance override",
+            HeapSource::GlobalSlider => "global slider",
+            HeapSource::Default => "default",
+        }
+    }
+}
+
+/// Single-source-of-truth effective heap resolution shared by UI labels and JVM launch args.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveHeap {
+    pub min_mb: u64,
+    pub max_mb: u64,
+    pub source: HeapSource,
+}
+
+/// Applies a Global RAM slider change immediately, clearing stale Danger Zone heap overrides
+/// so the slider always takes effect without requiring users to uncheck Danger Zone.
+/// Returns the derived `(min_mb, max_mb)` for keeping UI text fields in sync.
+pub fn apply_global_ram_slider(config: &mut LauncherConfig, new_max_mb: u64) -> (u64, u64) {
+    let clamped_max = new_max_mb.clamp(RAM_SLIDER_MIN_MB, RAM_SLIDER_MAX_MB);
+    let derived_min = (clamped_max / 2).clamp(SAFE_LOW_RAM_MIN_HEAP_MB, clamped_max);
+    config.global_ram_mb = Some(clamped_max);
+    config.danger_zone.min_heap_mb_override = None;
+    config.danger_zone.max_heap_mb_override = None;
+    (derived_min, clamped_max)
+}
+
+/// Resets the Global RAM slider and clears Danger Zone heap overrides back to auto defaults.
+/// Returns the recommended `(min_mb, max_mb)`.
+pub fn reset_global_ram_to_default(config: &mut LauncherConfig, total_ram_mb: u64) -> (u64, u64) {
+    config.global_ram_mb = None;
+    config.danger_zone.min_heap_mb_override = None;
+    config.danger_zone.max_heap_mb_override = None;
+    recommended_heap_mb(total_ram_mb)
+}
+
+/// Resolves effective `(min_mb, max_mb)` and the active source with precedence:
+/// Danger Zone override > Per-instance slider > Global slider > auto default.
+/// Never clamps user-chosen heap sizes to 1024 MB.
+pub fn resolve_effective_heap(
+    global_ram_mb: Option<u64>,
+    instance_ram_mb: Option<u64>,
+    danger_zone: &DangerZoneConfig,
+    total_ram_mb: u64,
+) -> EffectiveHeap {
+    let (default_min, default_max) = recommended_heap_mb(total_ram_mb);
+    let (max_mb, source) = if danger_zone.acknowledged && danger_zone.max_heap_mb_override.is_some()
+    {
+        (
+            danger_zone.max_heap_mb_override.unwrap_or(default_max),
+            HeapSource::DangerZoneOverride,
+        )
+    } else if let Some(inst_mb) = instance_ram_mb {
+        (inst_mb, HeapSource::InstanceOverride)
+    } else if let Some(glob_mb) = global_ram_mb {
+        (glob_mb, HeapSource::GlobalSlider)
+    } else {
+        (default_max, HeapSource::Default)
+    };
+
+    let min_mb = if danger_zone.acknowledged && danger_zone.min_heap_mb_override.is_some() {
+        danger_zone.min_heap_mb_override.unwrap_or(default_min)
+    } else {
+        (max_mb / 2).clamp(SAFE_LOW_RAM_MIN_HEAP_MB, max_mb)
+    };
+
+    EffectiveHeap {
+        min_mb,
+        max_mb,
+        source,
+    }
+}
+
 /// Resolves effective `(min_heap_mb, max_heap_mb)` with precedence:
 /// Danger Zone override > Per-instance slider > Global slider > soft `< 1 GB` default.
 /// Never clamps user-chosen heap sizes to 1024 MB.
@@ -164,24 +250,8 @@ pub fn resolve_effective_heap_mb(
     danger_zone: &DangerZoneConfig,
     total_ram_mb: u64,
 ) -> (u64, u64) {
-    let (default_min, default_max) = recommended_heap_mb(total_ram_mb);
-    let max_mb = if danger_zone.acknowledged && danger_zone.max_heap_mb_override.is_some() {
-        danger_zone.max_heap_mb_override.unwrap_or(default_max)
-    } else if let Some(inst_mb) = instance_ram_mb {
-        inst_mb
-    } else if let Some(glob_mb) = global_ram_mb {
-        glob_mb
-    } else {
-        default_max
-    };
-
-    let min_mb = if danger_zone.acknowledged && danger_zone.min_heap_mb_override.is_some() {
-        danger_zone.min_heap_mb_override.unwrap_or(default_min)
-    } else {
-        (max_mb / 2).clamp(SAFE_LOW_RAM_MIN_HEAP_MB, max_mb)
-    };
-
-    (min_mb, max_mb)
+    let eff = resolve_effective_heap(global_ram_mb, instance_ram_mb, danger_zone, total_ram_mb);
+    (eff.min_mb, eff.max_mb)
 }
 
 /// Returns non-blocking advisory warnings for a chosen max heap size (MB).
@@ -501,6 +571,41 @@ mod tests {
             build_jvm_settings_with_overrides(&dz_override, Some(4096), Some(2048), 21, 16384)
                 .unwrap();
         assert_eq!(s_dz.max_heap_mb, 6144);
+    }
+
+    #[test]
+    fn slider_sync_clears_stale_overrides_and_reset_restores_defaults() {
+        let mut cfg = LauncherConfig::default();
+        cfg.danger_zone.acknowledged = true;
+        cfg.danger_zone.min_heap_mb_override = Some(512);
+        cfg.danger_zone.max_heap_mb_override = Some(1536);
+
+        // Moving the global slider takes immediate effect even while Danger Zone is acknowledged.
+        let (min_mb, max_mb) = apply_global_ram_slider(&mut cfg, 4096);
+        assert_eq!((min_mb, max_mb), (2048, 4096));
+        assert_eq!(cfg.global_ram_mb, Some(4096));
+        assert_eq!(cfg.danger_zone.min_heap_mb_override, None);
+        assert_eq!(cfg.danger_zone.max_heap_mb_override, None);
+        let eff = resolve_effective_heap(cfg.global_ram_mb, None, &cfg.danger_zone, 16384);
+        assert_eq!(eff.min_mb, 2048);
+        assert_eq!(eff.max_mb, 4096);
+        assert_eq!(eff.source, HeapSource::GlobalSlider);
+
+        // Explicit Danger Zone override entered after slider move takes precedence.
+        cfg.danger_zone.max_heap_mb_override = Some(6144);
+        let eff_ov = resolve_effective_heap(cfg.global_ram_mb, None, &cfg.danger_zone, 16384);
+        assert_eq!(eff_ov.max_mb, 6144);
+        assert_eq!(eff_ov.source, HeapSource::DangerZoneOverride);
+
+        // Reset restores defaults and clears both slider and overrides.
+        let (rec_min, rec_max) = reset_global_ram_to_default(&mut cfg, 16384);
+        assert_eq!((rec_min, rec_max), (768, 1536));
+        assert_eq!(cfg.global_ram_mb, None);
+        assert_eq!(cfg.danger_zone.max_heap_mb_override, None);
+        assert_eq!(cfg.danger_zone.min_heap_mb_override, None);
+        let eff_def = resolve_effective_heap(cfg.global_ram_mb, None, &cfg.danger_zone, 16384);
+        assert_eq!(eff_def.max_mb, 1536);
+        assert_eq!(eff_def.source, HeapSource::Default);
     }
 
     #[test]
