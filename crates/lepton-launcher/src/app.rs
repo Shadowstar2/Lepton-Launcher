@@ -33,6 +33,7 @@ use lepton_core::modrinth::{
 };
 use lepton_core::mojang::MojangClient;
 use lepton_core::paths::LeptonPaths;
+use lepton_core::skins::{fetch_active_skin, upload_skin, ActiveSkinInfo, SkinVariant};
 use lepton_core::token_store::PlatformTokenStore;
 use tokio::runtime::Runtime;
 
@@ -90,6 +91,15 @@ enum WorkerEvent {
         kind: ContentKind,
         summary: Result<LocalImportSummary, String>,
     },
+    SkinFilePicked(PathBuf),
+    SkinLoaded {
+        info: Option<ActiveSkinInfo>,
+        preview_rgba: Option<(Vec<u8>, u32, u32)>,
+    },
+    SkinUploaded {
+        info: ActiveSkinInfo,
+    },
+    SkinError(String),
     ModIconLoaded {
         url: String,
         rgba: Vec<u8>,
@@ -230,6 +240,13 @@ pub struct LeptonApp {
     min_heap_input: String,
     max_heap_input: String,
     danger_zone_open: bool,
+
+    // Skin management state
+    active_skin_variant: SkinVariant,
+    selected_skin_path: Option<PathBuf>,
+    skin_preview_texture: Option<TextureHandle>,
+    skin_busy: bool,
+    skin_status: Option<(String, Color32)>,
 }
 
 impl LeptonApp {
@@ -358,6 +375,11 @@ impl LeptonApp {
             min_heap_input,
             max_heap_input,
             danger_zone_open: false,
+            active_skin_variant: SkinVariant::Classic,
+            selected_skin_path: None,
+            skin_preview_texture: None,
+            skin_busy: false,
+            skin_status: None,
         }
     }
 
@@ -482,6 +504,69 @@ impl LeptonApp {
                 }
                 WorkerEvent::LocalImportFinished { kind, summary } => {
                     self.apply_import_result(kind, summary);
+                }
+                WorkerEvent::SkinFilePicked(path) => {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        if let Ok(img) = image::load_from_memory(&bytes) {
+                            let rgba = img.into_rgba8();
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            let color_image =
+                                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                            self.skin_preview_texture = Some(ctx.load_texture(
+                                "lepton_skin_preview",
+                                color_image,
+                                TextureOptions::NEAREST,
+                            ));
+                        }
+                    }
+                    let label = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("skin.png")
+                        .to_string();
+                    self.selected_skin_path = Some(path);
+                    self.skin_status = Some((format!("Selected {label}"), theme::ACCENT_CYAN));
+                }
+                WorkerEvent::SkinLoaded { info, preview_rgba } => {
+                    self.skin_busy = false;
+                    if let Some((rgba, w, h)) = preview_rgba {
+                        let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize],
+                            &rgba,
+                        );
+                        self.skin_preview_texture = Some(ctx.load_texture(
+                            "lepton_skin_preview",
+                            color_image,
+                            TextureOptions::NEAREST,
+                        ));
+                    }
+                    if let Some(skin) = info {
+                        self.active_skin_variant = skin.variant;
+                        self.skin_status = Some((
+                            format!("Active skin: {}", skin.variant.display_name()),
+                            theme::OK_GREEN,
+                        ));
+                    } else {
+                        self.skin_status = Some((
+                            "No active skin returned by Mojang.".to_string(),
+                            theme::TEXT_MUTED,
+                        ));
+                    }
+                }
+                WorkerEvent::SkinUploaded { info } => {
+                    self.skin_busy = false;
+                    self.active_skin_variant = info.variant;
+                    self.selected_skin_path = None;
+                    self.skin_status = Some((
+                        format!("Skin updated! ({})", info.variant.display_name()),
+                        theme::OK_GREEN,
+                    ));
+                    self.status_line = "Skin updated!".to_string();
+                }
+                WorkerEvent::SkinError(err) => {
+                    self.skin_busy = false;
+                    self.skin_status = Some((err.clone(), theme::ERR_RED));
+                    self.status_line = format!("Skin error: {err}");
                 }
                 WorkerEvent::ModIconLoaded {
                     url,
@@ -723,6 +808,98 @@ impl LeptonApp {
                 self.status_line = format!("Import failed: {err}");
             }
         }
+    }
+
+    fn pick_skin_file(&mut self, ctx: egui::Context) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title("Choose Minecraft Skin (.png)")
+                .add_filter("PNG Skin (*.png)", &["png"])
+                .pick_file();
+            if let Some(path) = picked {
+                let _ = tx.send(WorkerEvent::SkinFilePicked(path));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn refresh_active_skin(&mut self, ctx: egui::Context) {
+        let Some(session) = self.session.clone() else {
+            self.skin_status = Some((
+                "Sign in with a Microsoft account to fetch your active skin.".to_string(),
+                theme::WARN_AMBER,
+            ));
+            return;
+        };
+        self.skin_busy = true;
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match fetch_active_skin(&http, &session).await {
+                Ok(info) => {
+                    let preview_rgba = if let Some(ref skin) = info {
+                        if let Ok(resp) = http.get(&skin.url).send().await {
+                            if let Ok(bytes) = resp.bytes().await {
+                                tokio::task::spawn_blocking(move || {
+                                    let img = image::load_from_memory(&bytes).ok()?;
+                                    let rgba = img.into_rgba8();
+                                    let (w, h) = rgba.dimensions();
+                                    Some((rgba.into_raw(), w, h))
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let _ = tx.send(WorkerEvent::SkinLoaded { info, preview_rgba });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::SkinError(e.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_skin_upload(&mut self, ctx: egui::Context) {
+        let Some(session) = self.session.clone() else {
+            self.skin_status = Some((
+                "Sign in with a Microsoft account to upload skins.".to_string(),
+                theme::ERR_RED,
+            ));
+            return;
+        };
+        let Some(path) = self.selected_skin_path.clone() else {
+            self.skin_status = Some((
+                "Choose a .png skin file first.".to_string(),
+                theme::WARN_AMBER,
+            ));
+            return;
+        };
+        self.skin_busy = true;
+        self.skin_status = Some(("Uploading skin to Mojang...".to_string(), theme::ACCENT_CYAN));
+        let variant = self.active_skin_variant;
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match upload_skin(&http, &session, &path, variant).await {
+                Ok(info) => {
+                    let _ = tx.send(WorkerEvent::SkinUploaded { info });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::SkinError(e.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
     }
 
     fn open_local_import_dialog(&mut self, ctx: egui::Context, kind: ContentKind) {
@@ -3241,6 +3418,131 @@ impl LeptonApp {
             {
                 self.start_microsoft_login(ctx.clone());
             }
+        });
+
+        // Skins Management card (full width)
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Skins")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::TEXT_BRIGHT),
+                );
+                theme::pill_frame(
+                    Color32::from_rgb(20, 44, 62),
+                    theme::ACCENT_CYAN,
+                )
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(self.active_skin_variant.display_name())
+                            .size(11.0)
+                            .color(theme::ACCENT_CYAN),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.skin_busy {
+                        ui.spinner();
+                    } else if theme::secondary_button(ui, "Refresh").clicked() {
+                        self.refresh_active_skin(ctx.clone());
+                    }
+                });
+            });
+
+            ui.horizontal(|ui| {
+                // Crisp 64x64 pixel-art skin texture preview (or subtle placeholder).
+                if let Some(ref tex) = self.skin_preview_texture {
+                    ui.add(
+                        egui::Image::new(tex)
+                            .fit_to_exact_size(egui::vec2(64.0, 64.0))
+                            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL)),
+                    );
+                } else {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+                    ui.painter().rect(
+                        rect,
+                        egui::CornerRadius::same(theme::RADIUS_CONTROL),
+                        theme::BG_INPUT,
+                        egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "PNG",
+                        egui::FontId::monospace(12.0),
+                        theme::TEXT_DIM,
+                    );
+                }
+
+                ui.add_space(6.0);
+
+                ui.vertical(|ui| {
+                    let uname = self
+                        .session
+                        .as_ref()
+                        .map(|s| s.username.as_str())
+                        .unwrap_or("Not signed in");
+                    ui.label(
+                        RichText::new(uname)
+                            .size(13.5)
+                            .strong()
+                            .color(theme::TEXT_BRIGHT),
+                    );
+
+                    ui.horizontal(|ui| {
+                        if theme::secondary_button(ui, "Choose Skin (.png)").clicked() {
+                            self.pick_skin_file(ctx.clone());
+                        }
+                        if theme::pill_select_button(
+                            ui,
+                            self.active_skin_variant == SkinVariant::Classic,
+                            "Classic",
+                        )
+                        .clicked()
+                        {
+                            self.active_skin_variant = SkinVariant::Classic;
+                        }
+                        if theme::pill_select_button(
+                            ui,
+                            self.active_skin_variant == SkinVariant::Slim,
+                            "Slim",
+                        )
+                        .clicked()
+                        {
+                            self.active_skin_variant = SkinVariant::Slim;
+                        }
+                        let upload_btn = egui::Button::new(
+                            RichText::new("Upload Skin")
+                                .strong()
+                                .color(Color32::from_rgb(10, 14, 20)),
+                        )
+                        .fill(theme::ACCENT_CYAN)
+                        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                        .min_size(egui::vec2(106.0, 30.0));
+                        if ui
+                            .add_enabled(!self.skin_busy, upload_btn)
+                            .clicked()
+                        {
+                            self.trigger_skin_upload(ctx.clone());
+                        }
+                    });
+
+                    if let Some((ref msg, col)) = self.skin_status {
+                        ui.label(RichText::new(msg).size(11.5).color(col));
+                    } else if self.config.developer_mode {
+                        ui.label(
+                            RichText::new(
+                                "Offline / Developer Mode active — Mojang skin uploads require a Microsoft account.",
+                            )
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    }
+                });
+            });
         });
 
         // Global RAM Slider (1536 MB default, no hard 1024 MB cap) — full width

@@ -8,6 +8,7 @@ pub mod local_import;
 pub mod modrinth;
 pub mod mojang;
 pub mod paths;
+pub mod skins;
 pub mod token_store;
 
 pub use paths::LeptonPaths;

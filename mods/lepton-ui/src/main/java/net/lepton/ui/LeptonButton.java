@@ -9,8 +9,7 @@ import net.minecraft.text.Text;
  *
  * Intentionally does NOT extend {@code ButtonWidget}, {@code PressableWidget}, or
  * {@code ClickableWidget} so {@code lepton-ui} stays binary-compatible across Minecraft
- * releases (e.g., 1.21.4 through 1.21.11+) where Mojang marks widget methods {@code final}
- * or changes method signatures.
+ * releases (e.g., 1.21.4 through 1.21.11+).
  */
 public final class LeptonButton {
     public enum Kind {
@@ -18,6 +17,7 @@ public final class LeptonButton {
         TEXT_DANGER,
         ICON_OPTIONS,
         ICON_MODS,
+        ICON_SHADERS,
         ICON_RESOURCE_PACKS,
         ICON_LANGUAGE,
         ICON_ACCESSIBILITY
@@ -92,39 +92,46 @@ public final class LeptonButton {
         return kind != Kind.TEXT && kind != Kind.TEXT_DANGER;
     }
 
+    /** Crisp compact vector glyphs sized for 22x22 top-right utility buttons. */
     private void drawIcon(DrawContext ctx, int cx, int cy, int c) {
         switch (kind) {
             case ICON_OPTIONS -> {
-                ctx.fill(cx - 5, cy - 3, cx + 5, cy - 2, c);
-                ctx.fill(cx - 3, cy - 4, cx - 1, cy - 1, c);
-                ctx.fill(cx - 5, cy + 2, cx + 5, cy + 3, c);
+                ctx.fill(cx - 4, cy - 2, cx + 4, cy - 1, c);
+                ctx.fill(cx - 2, cy - 3, cx, cy, c);
+                ctx.fill(cx - 4, cy + 2, cx + 4, cy + 3, c);
                 ctx.fill(cx + 1, cy + 1, cx + 3, cy + 4, c);
             }
             case ICON_MODS -> {
-                ctx.fill(cx - 5, cy - 5, cx - 1, cy - 1, c);
-                ctx.fill(cx + 1, cy - 5, cx + 5, cy - 1, c);
-                ctx.fill(cx - 5, cy + 1, cx - 1, cy + 5, c);
-                ctx.fill(cx + 1, cy + 1, cx + 5, cy + 5, c);
+                ctx.fill(cx - 4, cy - 4, cx - 1, cy - 1, c);
+                ctx.fill(cx + 1, cy - 4, cx + 4, cy - 1, c);
+                ctx.fill(cx - 4, cy + 1, cx - 1, cy + 4, c);
+                ctx.fill(cx + 1, cy + 1, cx + 4, cy + 4, c);
+            }
+            case ICON_SHADERS -> {
+                // Crisp 4-point sparkle/sun glyph for Iris shaders.
+                ctx.fill(cx, cy - 4, cx + 1, cy + 5, c);
+                ctx.fill(cx - 4, cy, cx + 5, cy + 1, c);
+                ctx.fill(cx - 2, cy - 2, cx + 3, cy + 3, c);
             }
             case ICON_RESOURCE_PACKS -> {
-                ctx.fill(cx - 5, cy - 4, cx + 5, cy - 2, c);
-                ctx.fill(cx - 5, cy - 1, cx + 5, cy + 1, c);
-                ctx.fill(cx - 5, cy + 2, cx + 5, cy + 4, c);
+                ctx.fill(cx - 4, cy - 3, cx + 4, cy - 2, c);
+                ctx.fill(cx - 4, cy, cx + 4, cy + 1, c);
+                ctx.fill(cx - 4, cy + 3, cx + 4, cy + 4, c);
             }
             case ICON_LANGUAGE -> {
-                ctx.fill(cx - 5, cy - 5, cx + 5, cy - 4, c);
-                ctx.fill(cx - 5, cy + 4, cx + 5, cy + 5, c);
-                ctx.fill(cx - 5, cy - 5, cx - 4, cy + 5, c);
-                ctx.fill(cx + 4, cy - 5, cx + 5, cy + 5, c);
-                ctx.fill(cx - 5, cy, cx + 5, cy + 1, c);
-                ctx.fill(cx, cy - 5, cx + 1, cy + 5, c);
+                ctx.fill(cx - 4, cy - 4, cx + 4, cy - 3, c);
+                ctx.fill(cx - 4, cy + 3, cx + 4, cy + 4, c);
+                ctx.fill(cx - 4, cy - 4, cx - 3, cy + 4, c);
+                ctx.fill(cx + 3, cy - 4, cx + 4, cy + 4, c);
+                ctx.fill(cx - 4, cy, cx + 4, cy + 1, c);
+                ctx.fill(cx, cy - 4, cx + 1, cy + 4, c);
             }
             case ICON_ACCESSIBILITY -> {
-                ctx.fill(cx - 1, cy - 5, cx + 2, cy - 2, c);
-                ctx.fill(cx - 5, cy - 1, cx + 6, cy, c);
-                ctx.fill(cx - 1, cy, cx + 2, cy + 3, c);
-                ctx.fill(cx - 3, cy + 3, cx - 1, cy + 6, c);
-                ctx.fill(cx + 2, cy + 3, cx + 4, cy + 6, c);
+                ctx.fill(cx - 1, cy - 4, cx + 2, cy - 2, c);
+                ctx.fill(cx - 4, cy - 1, cx + 5, cy, c);
+                ctx.fill(cx - 1, cy, cx + 2, cy + 2, c);
+                ctx.fill(cx - 2, cy + 2, cx - 1, cy + 5, c);
+                ctx.fill(cx + 2, cy + 2, cx + 3, cy + 5, c);
             }
             default -> {}
         }

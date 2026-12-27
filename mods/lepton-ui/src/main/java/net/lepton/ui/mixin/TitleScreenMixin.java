@@ -83,11 +83,11 @@ public abstract class TitleScreenMixin extends Screen {
         this.lepton$wasLeftDown = lepton$isLeftMouseDown(mc);
         this.lepton$cachedVersion = lepton$resolveMcVersion();
 
-        // Top-right compact utility icon bar.
-        int iconSize = 28;
-        int iconGap = 6;
-        int topY = 12;
-        int rightX = this.width - 14 - iconSize;
+        // Top-right compact utility icon bar (22x22 buttons, tight 4px gap).
+        int iconSize = 22;
+        int iconGap = 4;
+        int topY = 10;
+        int rightX = this.width - 10 - iconSize;
 
         lepton$buttons.add(new LeptonButton(
                 rightX,
@@ -133,6 +133,21 @@ public abstract class TitleScreenMixin extends Screen {
         ));
         rightX -= (iconSize + iconGap);
 
+        // Conditional Shaders button when Iris is installed.
+        if (FabricLoader.getInstance().isModLoaded("iris")) {
+            lepton$buttons.add(new LeptonButton(
+                    rightX,
+                    topY,
+                    iconSize,
+                    iconSize,
+                    LeptonButton.Kind.ICON_SHADERS,
+                    "Shaders",
+                    true,
+                    () -> lepton$openIrisShaders(mc)
+            ));
+            rightX -= (iconSize + iconGap);
+        }
+
         boolean modMenuLoaded = FabricLoader.getInstance().isModLoaded("modmenu");
         lepton$buttons.add(new LeptonButton(
                 rightX,
@@ -157,9 +172,9 @@ public abstract class TitleScreenMixin extends Screen {
                 () -> lepton$safeSetScreen(mc, () -> new OptionsScreen(this, mc.options))
         ));
 
-        // Center stack: Singleplayer, Multiplayer, Realms, separated Quit Game.
+        // Center stack shifted higher for balanced vertical breathing room.
         int centerX = this.width / 2 - BUTTON_WIDTH / 2;
-        int startY = this.height / 2 - 14;
+        int startY = lepton$stackStartY();
 
         lepton$buttons.add(new LeptonButton(
                 centerX,
@@ -248,9 +263,9 @@ public abstract class TitleScreenMixin extends Screen {
                 LeptonTheme.TEXT_PRIMARY
         );
 
-        // Center Lepton emblem + wordmark.
+        // Center Lepton emblem + wordmark positioned cleanly above the shifted button stack.
         int iconSize = 48;
-        int brandTopY = this.height / 2 - 96;
+        int brandTopY = lepton$stackStartY() - 80;
         int iconX = this.width / 2 - iconSize / 2;
         lepton$drawLogo(ctx, iconX, brandTopY, iconSize);
         LeptonTheme.drawCenteredTextWithShadow(
@@ -316,6 +331,23 @@ public abstract class TitleScreenMixin extends Screen {
             mc.setScreen(factory.get());
         } catch (Throwable ignored) {
             // Defensive guard against version-specific screen constructor differences.
+        }
+    }
+
+    @Unique
+    private int lepton$stackStartY() {
+        // Shifts logo + button stack noticeably upward while keeping comfortable top margin on small windows.
+        return Math.max(108, this.height / 2 - 36);
+    }
+
+    @Unique
+    private void lepton$openIrisShaders(MinecraftClient mc) {
+        try {
+            Class<?> irisScreenClass = Class.forName("net.irisshaders.iris.gui.screen.ShaderPackScreen");
+            Screen shaderScreen = (Screen) irisScreenClass.getConstructor(Screen.class).newInstance(this);
+            mc.setScreen(shaderScreen);
+        } catch (Throwable ignored) {
+            // Iris not present or incompatible; fail safely.
         }
     }
 
