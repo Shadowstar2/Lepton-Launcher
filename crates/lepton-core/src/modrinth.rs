@@ -51,6 +51,43 @@ pub struct InstallOutcome {
     pub installed_dependencies: Vec<ResolvedMod>,
 }
 
+/// Result of installing a shaderpack (and optionally auto-installing Iris Shaders).
+#[derive(Debug, Clone)]
+pub struct ShaderInstallOutcome {
+    pub shader: ResolvedMod,
+    pub installed_iris: Option<InstallOutcome>,
+}
+
+/// Returns `true` when `mc_version` supports modern Iris Shaders on Fabric (`>= 1.16.5`).
+pub fn supports_iris(mc_version: &str) -> bool {
+    let mut parts = mc_version.trim().split('.');
+    let Some(major) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+        return false;
+    };
+    let minor = parts
+        .next()
+        .and_then(|p| {
+            let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u32>().ok()
+        })
+        .unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|p| {
+            let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u32>().ok()
+        })
+        .unwrap_or(0);
+
+    if major > 1 {
+        return true;
+    }
+    if major == 1 && minor > 16 {
+        return true;
+    }
+    major == 1 && minor == 16 && patch >= 5
+}
+
 /// Returns the curated optimization stack tailored to the target loader:
 /// - `Fabric`: 7 mods including `fabric-api`.
 /// - `LegacyFabric`: swaps `fabric-api` for `legacy-fabric-api`.
@@ -186,6 +223,235 @@ impl ModrinthClient {
                 icon_url: h.icon_url,
             })
             .collect())
+    }
+
+    /// Searches Modrinth shaderpacks (`project_type:shader`) compatible with `mc_version`.
+    pub async fn search_shaders(
+        &self,
+        query: &str,
+        mc_version: &str,
+        limit: usize,
+    ) -> Result<Vec<ModSearchHit>> {
+        let facets = vec![
+            vec!["project_type:shader".to_string()],
+            vec![format!("versions:{mc_version}")],
+        ];
+        let facets_json = serde_json::to_string(&facets)?;
+        let limit_str = limit.clamp(1, 50).to_string();
+        let index = if query.trim().is_empty() {
+            "downloads"
+        } else {
+            "relevance"
+        };
+
+        let resp = self
+            .http
+            .get(format!("{MODRINTH_API_BASE}/search"))
+            .query(&[
+                ("query", query.trim()),
+                ("facets", facets_json.as_str()),
+                ("limit", limit_str.as_str()),
+                ("index", index),
+            ])
+            .send()
+            .await
+            .map_err(|e| LeptonError::Http(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            return Err(LeptonError::Modrinth(format!(
+                "Modrinth shader search failed (HTTP {})",
+                resp.status()
+            )));
+        }
+
+        let body: SearchResponse = resp
+            .json()
+            .await
+            .map_err(|e| LeptonError::Http(e.to_string()))?;
+
+        Ok(body
+            .hits
+            .into_iter()
+            .map(|h| ModSearchHit {
+                project_id: h.project_id,
+                slug: h.slug,
+                title: h.title,
+                description: h.description,
+                author: h.author,
+                downloads: h.downloads,
+                categories: h.categories,
+                icon_url: h.icon_url,
+            })
+            .collect())
+    }
+
+    /// Resolves the latest compatible shaderpack `.zip` release for `mc_version`.
+    pub async fn resolve_shader(
+        &self,
+        slug_or_id: &str,
+        title: &str,
+        mc_version: &str,
+    ) -> Result<ResolvedMod> {
+        let mut out = ResolvedMod::pending(slug_or_id, title);
+        let game_versions =
+            serde_json::to_string(&[mc_version]).unwrap_or_else(|_| format!("[\"{mc_version}\"]"));
+        let url = format!("{MODRINTH_API_BASE}/project/{slug_or_id}/version");
+
+        let resp = self
+            .http
+            .get(&url)
+            .query(&[("game_versions", game_versions.as_str())])
+            .send()
+            .await
+            .map_err(|e| LeptonError::Http(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            return Err(LeptonError::Modrinth(format!(
+                "Modrinth shader version query returned HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let versions: Vec<ModrinthVersion> = resp
+            .json()
+            .await
+            .map_err(|e| LeptonError::Http(e.to_string()))?;
+
+        let Some(latest) = versions.into_iter().next() else {
+            return Err(LeptonError::Modrinth(format!(
+                "No shaderpack build found for MC {mc_version}"
+            )));
+        };
+
+        let Some(file) = latest
+            .files
+            .iter()
+            .find(|f| f.primary)
+            .or_else(|| latest.files.first())
+        else {
+            return Err(LeptonError::Modrinth(
+                "Modrinth shader entry had no downloadable files".to_string(),
+            ));
+        };
+
+        out.status = ModStatus::Resolved;
+        out.project_id = Some(latest.project_id);
+        out.version_id = Some(latest.id);
+        out.version_number = Some(latest.version_number);
+        out.file_name = Some(file.filename.clone());
+        out.download_url = Some(file.url.clone());
+        out.sha1 = file.hashes.get("sha1").map(|s| s.to_ascii_lowercase());
+        out.sha512 = file.hashes.get("sha512").map(|s| s.to_ascii_lowercase());
+        out.size_bytes = Some(file.size);
+        Ok(out)
+    }
+
+    /// Downloads & SHA-verifies a shaderpack into the global cache, hard-links it into
+    /// `<game_dir>/shaderpacks/`, and auto-installs `iris` (with deps) on modern Fabric instances.
+    pub async fn install_shader(
+        &self,
+        paths: &LeptonPaths,
+        game_dir: &Path,
+        slug_or_id: &str,
+        title: &str,
+        mc_version: &str,
+        loader: ModLoader,
+    ) -> Result<ShaderInstallOutcome> {
+        let mut shader = self.resolve_shader(slug_or_id, title, mc_version).await?;
+        let url = shader
+            .download_url
+            .clone()
+            .ok_or_else(|| LeptonError::Modrinth(format!("Missing download URL for {slug_or_id}")))?;
+        let file_name = shader
+            .file_name
+            .clone()
+            .ok_or_else(|| LeptonError::Modrinth(format!("Missing filename for {slug_or_id}")))?;
+
+        let shader_dir = game_dir.join("shaderpacks");
+        fs::create_dir_all(&shader_dir)?;
+        let dest_path = shader_dir.join(&file_name);
+
+        let cache_key = shader
+            .sha512
+            .as_deref()
+            .map(|h| ("sha512", h))
+            .or_else(|| shader.sha1.as_deref().map(|h| ("sha1", h)));
+
+        if let Some((algo, hash)) = cache_key {
+            let cache_path = paths.cached_artifact_path(algo, hash);
+            let cache_valid = if cache_path.exists() {
+                fs::read(&cache_path).ok().is_some_and(|b| {
+                    verify_hashes(&b, shader.sha1.as_deref(), shader.sha512.as_deref(), &file_name)
+                        .is_ok()
+                })
+            } else {
+                false
+            };
+            if !cache_valid {
+                self.fetch_and_cache(&url, &cache_path, &shader, &file_name)
+                    .await?;
+            }
+            let hard_linked = install_from_cache_or_copy(&cache_path, &dest_path)?;
+            shader.status = ModStatus::Verified;
+            shader.enabled = true;
+            shader.message = Some(if hard_linked {
+                "Verified & hard-linked from cache".to_string()
+            } else {
+                "Verified & copied from cache".to_string()
+            });
+        } else {
+            let resp = self
+                .http
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| LeptonError::Http(e.to_string()))?;
+            if !resp.status().is_success() {
+                return Err(LeptonError::Modrinth(format!(
+                    "Shader download failed ({}) for {slug_or_id}",
+                    resp.status()
+                )));
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| LeptonError::Http(e.to_string()))?
+                .to_vec();
+            fs::write(&dest_path, &bytes)?;
+            shader.status = ModStatus::Verified;
+            shader.enabled = true;
+            shader.message = Some("Installed".to_string());
+        }
+
+        // On modern Fabric (>= 1.16.5), auto-install Iris Shaders if not already present.
+        let mut installed_iris = None;
+        if loader == ModLoader::Fabric && supports_iris(mc_version) {
+            let has_iris = list_installed_mods(game_dir)
+                .unwrap_or_default()
+                .iter()
+                .any(|m| m.file_name.to_ascii_lowercase().contains("iris"));
+            if !has_iris {
+                let known = HashSet::new();
+                if let Ok(outcome) = self
+                    .install_project_with_deps(
+                        paths,
+                        game_dir,
+                        "iris",
+                        "Iris Shaders",
+                        mc_version,
+                        &known,
+                    )
+                    .await
+                {
+                    installed_iris = Some(outcome);
+                }
+            }
+        }
+
+        Ok(ShaderInstallOutcome {
+            shader,
+            installed_iris,
+        })
     }
 
     /// Resolves the latest compatible Fabric release for a single Modrinth project slug.
@@ -715,6 +981,84 @@ pub fn delete_installed_mod(game_dir: &Path, file_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Lists all `.zip` and `.zip.disabled` shaderpacks inside `<game_dir>/shaderpacks`.
+pub fn list_installed_shaders(game_dir: &Path) -> Result<Vec<InstalledModEntry>> {
+    let dir = game_dir.join("shaderpacks");
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let enabled = if name.ends_with(".zip") {
+            true
+        } else if name.ends_with(".zip.disabled") {
+            false
+        } else {
+            continue;
+        };
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        entries.push(InstalledModEntry {
+            file_name: name.to_string(),
+            enabled,
+            size_bytes,
+            path: path.display().to_string(),
+        });
+    }
+
+    entries.sort_by_key(|a| a.file_name.to_ascii_lowercase());
+    Ok(entries)
+}
+
+/// Toggles a shaderpack between enabled (`.zip`) and disabled (`.zip.disabled`).
+pub fn toggle_shader_enabled(game_dir: &Path, file_name: &str) -> Result<InstalledModEntry> {
+    let dir = game_dir.join("shaderpacks");
+    let src = dir.join(file_name);
+    if !src.exists() {
+        return Err(LeptonError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Shaderpack not found: {file_name}"),
+        )));
+    }
+
+    let (new_name, new_enabled) = if let Some(base) = file_name.strip_suffix(".disabled") {
+        (base.to_string(), true)
+    } else if file_name.ends_with(".zip") {
+        (format!("{file_name}.disabled"), false)
+    } else {
+        return Err(LeptonError::Modrinth(format!(
+            "Unsupported shaderpack filename for toggle: {file_name}"
+        )));
+    };
+
+    let dst = dir.join(&new_name);
+    fs::rename(&src, &dst)?;
+    let size_bytes = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+    Ok(InstalledModEntry {
+        file_name: new_name,
+        enabled: new_enabled,
+        size_bytes,
+        path: dst.display().to_string(),
+    })
+}
+
+/// Removes a shaderpack `.zip` (or `.zip.disabled`) from `<game_dir>/shaderpacks`.
+pub fn delete_installed_shader(game_dir: &Path, file_name: &str) -> Result<()> {
+    let target = game_dir.join("shaderpacks").join(file_name);
+    if target.exists() {
+        fs::remove_file(target)?;
+    }
+    Ok(())
+}
+
 /// Parses a mod JAR filename into a clean display name and optional version string.
 ///
 /// Examples:
@@ -938,6 +1282,46 @@ mod tests {
         assert!(list_installed_mods(&game_dir).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shaderpack_hardlink_install_and_zip_disabled_toggle_roundtrip() {
+        let root = unique_temp_dir("shader-toggle");
+        let cache_file = root.join("cache").join("complementary.zip");
+        LeptonPaths::ensure_parent(&cache_file).unwrap();
+        fs::write(&cache_file, b"fake-shader-zip").unwrap();
+
+        let game_dir = root.join("instance").join(".minecraft");
+        let dest = game_dir.join("shaderpacks").join("complementary.zip");
+        let _hard_linked = install_from_cache_or_copy(&cache_file, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"fake-shader-zip");
+
+        let list = list_installed_shaders(&game_dir).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].enabled);
+
+        let disabled = toggle_shader_enabled(&game_dir, "complementary.zip").unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.file_name, "complementary.zip.disabled");
+
+        let reenabled = toggle_shader_enabled(&game_dir, "complementary.zip.disabled").unwrap();
+        assert!(reenabled.enabled);
+        assert_eq!(reenabled.file_name, "complementary.zip");
+
+        delete_installed_shader(&game_dir, "complementary.zip").unwrap();
+        assert!(list_installed_shaders(&game_dir).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn iris_support_version_check() {
+        assert!(supports_iris("1.21.11"));
+        assert!(supports_iris("1.20.4"));
+        assert!(supports_iris("1.16.5"));
+        assert!(!supports_iris("1.16.4"));
+        assert!(!supports_iris("1.12.2"));
+        assert!(!supports_iris("1.8.9"));
     }
 
     #[test]

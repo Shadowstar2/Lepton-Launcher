@@ -22,8 +22,8 @@ use lepton_core::jvm::{
     resolve_java_executable, validate_danger_zone,
 };
 use lepton_core::modrinth::{
-    delete_installed_mod, list_installed_mods, parse_mod_display_info, toggle_mod_enabled,
-    ModrinthClient,
+    delete_installed_mod, delete_installed_shader, list_installed_mods, list_installed_shaders,
+    parse_mod_display_info, toggle_mod_enabled, toggle_shader_enabled, ModrinthClient,
 };
 use lepton_core::mojang::MojangClient;
 use lepton_core::paths::LeptonPaths;
@@ -44,6 +44,7 @@ enum ActivePage {
 enum ModsSubTab {
     Installed,
     Browse,
+    Shaders,
 }
 
 enum WorkerEvent {
@@ -55,6 +56,13 @@ enum WorkerEvent {
     ManifestFailed(String),
     SearchResults(Vec<ModSearchHit>),
     SearchFailed(String),
+    ShaderSearchResults(Vec<ModSearchHit>),
+    ShaderSearchFailed(String),
+    ShaderInstalled {
+        slug: String,
+        message: String,
+    },
+    ShaderInstallFailed(String),
     ModIconLoaded {
         url: String,
         rgba: Vec<u8>,
@@ -149,6 +157,15 @@ pub struct LeptonApp {
     mod_icons_pending: HashSet<String>,
     mod_notice: Option<(String, Color32)>,
 
+    // Shaders state
+    installed_shaders: Vec<InstalledModEntry>,
+    shader_search_query: String,
+    shader_search_results: Vec<ModSearchHit>,
+    shader_search_loading: bool,
+    shader_search_error: Option<String>,
+    shader_search_loaded_for: Option<String>,
+    installing_shader_slugs: HashSet<String>,
+
     // Async messaging
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
@@ -191,6 +208,9 @@ impl LeptonApp {
         let selected_instance_id = instances[0].id.clone();
         let installed_mods =
             list_installed_mods(std::path::Path::new(&instances[0].game_dir)).unwrap_or_default();
+        let installed_shaders =
+            list_installed_shaders(std::path::Path::new(&instances[0].game_dir))
+                .unwrap_or_default();
 
         let token_store = PlatformTokenStore::new(&paths.token_file);
         let stored_session = token_store.load().ok().flatten();
@@ -252,6 +272,13 @@ impl LeptonApp {
             mod_icon_order: VecDeque::new(),
             mod_icons_pending: HashSet::new(),
             mod_notice: None,
+            installed_shaders,
+            shader_search_query: String::new(),
+            shader_search_results: Vec::new(),
+            shader_search_loading: false,
+            shader_search_error: None,
+            shader_search_loaded_for: None,
+            installing_shader_slugs: HashSet::new(),
             tx,
             rx,
             busy_label: None,
@@ -279,15 +306,18 @@ impl LeptonApp {
     fn select_instance(&mut self, id: String) {
         self.selected_instance_id = id;
         self.mod_search_loaded_for = None;
+        self.shader_search_loaded_for = None;
         self.reload_installed_mods();
     }
 
     fn reload_installed_mods(&mut self) {
-        if let Some(inst) = self.active_instance() {
-            self.installed_mods =
-                list_installed_mods(std::path::Path::new(&inst.game_dir)).unwrap_or_default();
+        let dir = self.active_instance().map(|inst| PathBuf::from(&inst.game_dir));
+        if let Some(dir) = dir {
+            self.installed_mods = list_installed_mods(&dir).unwrap_or_default();
+            self.installed_shaders = list_installed_shaders(&dir).unwrap_or_default();
         } else {
             self.installed_mods.clear();
+            self.installed_shaders.clear();
         }
     }
 
@@ -340,6 +370,26 @@ impl LeptonApp {
                 WorkerEvent::SearchFailed(err) => {
                     self.mod_search_loading = false;
                     self.mod_search_error = Some(err);
+                }
+                WorkerEvent::ShaderSearchResults(hits) => {
+                    self.shader_search_results = hits;
+                    self.shader_search_loading = false;
+                    self.shader_search_error = None;
+                }
+                WorkerEvent::ShaderSearchFailed(err) => {
+                    self.shader_search_loading = false;
+                    self.shader_search_error = Some(err);
+                }
+                WorkerEvent::ShaderInstalled { slug, message } => {
+                    self.installing_shader_slugs.remove(&slug);
+                    self.reload_installed_mods();
+                    self.mod_notice = Some((message, theme::OK_GREEN));
+                    self.status_line = format!("Installed shaderpack: {slug}");
+                }
+                WorkerEvent::ShaderInstallFailed(err) => {
+                    self.installing_shader_slugs.clear();
+                    self.mod_notice = Some((err.clone(), theme::ERR_RED));
+                    self.status_line = format!("Shader install failed: {err}");
                 }
                 WorkerEvent::ModIconLoaded {
                     url,
@@ -491,6 +541,83 @@ impl LeptonApp {
                 }
                 None => {
                     let _ = tx.send(WorkerEvent::ModIconFailed(url_owned));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn run_shader_search(&mut self, ctx: egui::Context) {
+        let Some(inst) = self.active_instance().cloned() else {
+            return;
+        };
+        self.shader_search_loading = true;
+        self.shader_search_error = None;
+        self.shader_search_loaded_for = Some(format!(
+            "{}:{}:{}",
+            inst.id, inst.minecraft_version, self.shader_search_query
+        ));
+        let query = self.shader_search_query.clone();
+        let client = ModrinthClient::new(self.http.clone());
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match client
+                .search_shaders(&query, &inst.minecraft_version, 20)
+                .await
+            {
+                Ok(hits) => {
+                    let _ = tx.send(WorkerEvent::ShaderSearchResults(hits));
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::ShaderSearchFailed(e.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_shader_from_browser(&mut self, ctx: egui::Context, hit: &ModSearchHit) {
+        let Some(inst) = self.active_instance().cloned() else {
+            return;
+        };
+        if self.installing_shader_slugs.contains(&hit.slug) {
+            return;
+        }
+        self.installing_shader_slugs.insert(hit.slug.clone());
+        let client = ModrinthClient::new(self.http.clone());
+        let paths = self.paths.clone();
+        let game_dir = PathBuf::from(&inst.game_dir);
+        let slug = hit.slug.clone();
+        let title = hit.title.clone();
+        let mc_version = inst.minecraft_version.clone();
+        let loader = inst.loader;
+        let tx = self.tx.clone();
+
+        self.rt.spawn(async move {
+            match client
+                .install_shader(&paths, &game_dir, &slug, &title, &mc_version, loader)
+                .await
+            {
+                Ok(outcome) => {
+                    let msg = if let Some(iris) = outcome.installed_iris {
+                        let mut extras = vec!["Iris Shaders".to_string()];
+                        for d in iris.installed_dependencies {
+                            extras.push(d.purpose);
+                        }
+                        format!("Installed {title} (+ {})", extras.join(", "))
+                    } else {
+                        format!(
+                            "Installed {title} ({})",
+                            outcome
+                                .shader
+                                .version_number
+                                .unwrap_or_else(|| "latest".into())
+                        )
+                    };
+                    let _ = tx.send(WorkerEvent::ShaderInstalled { slug, message: msg });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::ShaderInstallFailed(format!("{title}: {e}")));
                 }
             }
             ctx.request_repaint();
@@ -970,31 +1097,6 @@ impl LeptonApp {
                                 );
                             });
                         });
-
-                    ui.add_space(4.0);
-
-                    // Compact heap target indicator
-                    let (_, rec_max) = recommended_heap_mb(self.system_mem.total_mb);
-                    let active_max = if self.config.danger_zone.acknowledged {
-                        self.config
-                            .danger_zone
-                            .max_heap_mb_override
-                            .unwrap_or(rec_max)
-                    } else {
-                        rec_max
-                    };
-                    let col = if active_max <= 768 {
-                        theme::OK_GREEN
-                    } else {
-                        theme::WARN_AMBER
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "Heap {active_max} MB · < {TOTAL_MEMORY_BUDGET_MB} MB goal"
-                        ))
-                        .size(10.5)
-                        .color(col),
-                    );
                 });
             });
     }
@@ -1646,6 +1748,10 @@ impl LeptonApp {
                             format!("Installed Mods ({})", self.installed_mods.len()),
                         ),
                         (ModsSubTab::Browse, "Browse Modrinth".to_string()),
+                        (
+                            ModsSubTab::Shaders,
+                            format!("Shaders ({})", self.installed_shaders.len()),
+                        ),
                     ];
                     for (tab, label) in tabs {
                         let is_active = self.mods_tab == tab;
@@ -1673,19 +1779,36 @@ impl LeptonApp {
                         .fill(fill)
                         .stroke(border)
                         .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
-                        .min_size(egui::vec2(148.0, 32.0));
+                        .min_size(egui::vec2(138.0, 32.0));
                         if ui.add(btn).clicked() {
                             self.mods_tab = tab;
-                            if tab == ModsSubTab::Installed {
-                                self.reload_installed_mods();
-                            } else {
-                                self.focus_mod_search = true;
-                                let key = format!(
-                                    "{}:{}:{}",
-                                    active.id, active.minecraft_version, self.mod_search_query
-                                );
-                                if self.mod_search_loaded_for.as_deref() != Some(key.as_str()) {
-                                    self.run_mod_search(ctx.clone());
+                            match tab {
+                                ModsSubTab::Installed => {
+                                    self.reload_installed_mods();
+                                }
+                                ModsSubTab::Browse => {
+                                    self.focus_mod_search = true;
+                                    let key = format!(
+                                        "{}:{}:{}",
+                                        active.id, active.minecraft_version, self.mod_search_query
+                                    );
+                                    if self.mod_search_loaded_for.as_deref() != Some(key.as_str()) {
+                                        self.run_mod_search(ctx.clone());
+                                    }
+                                }
+                                ModsSubTab::Shaders => {
+                                    self.reload_installed_mods();
+                                    let key = format!(
+                                        "{}:{}:{}",
+                                        active.id,
+                                        active.minecraft_version,
+                                        self.shader_search_query
+                                    );
+                                    if self.shader_search_loaded_for.as_deref()
+                                        != Some(key.as_str())
+                                    {
+                                        self.run_shader_search(ctx.clone());
+                                    }
                                 }
                             }
                         }
@@ -1700,6 +1823,333 @@ impl LeptonApp {
         match self.mods_tab {
             ModsSubTab::Installed => self.render_installed_mods_tab(ui, ctx, &active),
             ModsSubTab::Browse => self.render_mod_browser_tab(ui, ctx, &active),
+            ModsSubTab::Shaders => self.render_shaders_tab(ui, ctx, &active),
+        }
+    }
+
+    fn render_shaders_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        active: &InstanceConfig,
+    ) {
+        let game_dir = PathBuf::from(&active.game_dir);
+
+        // Installed Shaders section
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Installed Shaders")
+                    .size(14.0)
+                    .strong()
+                    .color(theme::TEXT_BRIGHT),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::secondary_button(ui, "Refresh").clicked() {
+                    self.reload_installed_mods();
+                }
+            });
+        });
+
+        if self.installed_shaders.is_empty() {
+            theme::card_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new("No shaderpacks installed yet. Browse Modrinth shaders below — Iris Shaders installs automatically on modern Fabric.")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+        } else {
+            let mut toggle_name: Option<String> = None;
+            let mut delete_name: Option<String> = None;
+            for entry in &self.installed_shaders {
+                let display = entry
+                    .file_name
+                    .strip_suffix(".zip.disabled")
+                    .or_else(|| entry.file_name.strip_suffix(".zip"))
+                    .unwrap_or(&entry.file_name);
+                theme::mod_row_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let mut enabled = entry.enabled;
+                        if theme::toggle_switch(ui, &mut enabled, theme::ACCENT_CYAN)
+                            .on_hover_text(if entry.enabled {
+                                "Disable shaderpack"
+                            } else {
+                                "Enable shaderpack"
+                            })
+                            .changed()
+                        {
+                            toggle_name = Some(entry.file_name.clone());
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(display)
+                                .size(13.0)
+                                .strong()
+                                .color(if entry.enabled {
+                                    theme::TEXT_BRIGHT
+                                } else {
+                                    theme::TEXT_DIM
+                                }),
+                        )
+                        .on_hover_text(&entry.file_name);
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::ghost_danger_button(ui, "Remove")
+                                .on_hover_text(&entry.file_name)
+                                .clicked()
+                            {
+                                delete_name = Some(entry.file_name.clone());
+                            }
+                            ui.add_space(4.0);
+                            let (txt, bg, border, col) = if entry.enabled {
+                                (
+                                    "Enabled",
+                                    Color32::from_rgb(16, 42, 34),
+                                    Color32::from_rgb(38, 120, 92),
+                                    theme::OK_GREEN,
+                                )
+                            } else {
+                                (
+                                    "Disabled",
+                                    Color32::from_rgb(44, 35, 18),
+                                    Color32::from_rgb(122, 92, 36),
+                                    theme::WARN_AMBER,
+                                )
+                            };
+                            theme::pill_frame(bg, border).show(ui, |ui| {
+                                ui.label(RichText::new(txt).size(10.5).color(col));
+                            });
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format_file_size(entry.size_bytes))
+                                    .size(11.5)
+                                    .color(theme::TEXT_DIM),
+                            );
+                        });
+                    });
+                });
+            }
+            if let Some(name) = toggle_name {
+                match toggle_shader_enabled(&game_dir, &name) {
+                    Ok(updated) => {
+                        self.mod_notice = Some((
+                            format!(
+                                "{} {}",
+                                if updated.enabled { "Enabled" } else { "Disabled" },
+                                updated.file_name
+                            ),
+                            theme::ACCENT_CYAN,
+                        ));
+                        self.reload_installed_mods();
+                    }
+                    Err(e) => self.mod_notice = Some((e.to_string(), theme::ERR_RED)),
+                }
+            }
+            if let Some(name) = delete_name {
+                match delete_installed_shader(&game_dir, &name) {
+                    Ok(()) => {
+                        self.mod_notice = Some((format!("Removed {name}"), theme::TEXT_MUTED));
+                        self.reload_installed_mods();
+                    }
+                    Err(e) => self.mod_notice = Some((e.to_string(), theme::ERR_RED)),
+                }
+            }
+        }
+
+        ui.add_space(10.0);
+
+        // Browse Modrinth Shaders section
+        ui.label(
+            RichText::new("Browse Modrinth Shaders")
+                .size(14.0)
+                .strong()
+                .color(theme::TEXT_BRIGHT),
+        );
+
+        ui.horizontal(|ui| {
+            let resp = theme::styled_text_edit(
+                ui,
+                &mut self.shader_search_query,
+                &format!(
+                    "Search Modrinth shaders for MC {}...",
+                    active.minecraft_version
+                ),
+                (ui.available_width() - 102.0).max(180.0),
+            );
+            let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if theme::secondary_button(ui, "Search").clicked() || submit {
+                self.run_shader_search(ctx.clone());
+            }
+        });
+
+        if self.shader_search_loading {
+            theme::card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!(
+                            "Querying Modrinth shaders for MC {}...",
+                            active.minecraft_version
+                        ))
+                        .color(theme::TEXT_MUTED),
+                    );
+                });
+            });
+            return;
+        }
+
+        let mut retry_search = false;
+        if let Some(ref err) = self.shader_search_error {
+            theme::danger_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("✖ Could not load shaders: {err}"))
+                            .size(12.0)
+                            .color(theme::ERR_RED),
+                    );
+                    if theme::secondary_button(ui, "Retry").clicked() {
+                        retry_search = true;
+                    }
+                });
+            });
+            if retry_search {
+                self.run_shader_search(ctx.clone());
+            }
+            return;
+        }
+
+        if self.shader_search_results.is_empty() {
+            theme::card_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "No matching shaderpacks found on Modrinth for MC {}.",
+                        active.minecraft_version
+                    ))
+                    .color(theme::TEXT_MUTED),
+                );
+            });
+            return;
+        }
+
+        let installed_lower: Vec<String> = self
+            .installed_shaders
+            .iter()
+            .map(|s| s.file_name.to_ascii_lowercase())
+            .collect();
+        let hits = self.shader_search_results.clone();
+
+        for hit in &hits {
+            let slug_lower = hit.slug.to_ascii_lowercase();
+            let title_token = hit
+                .title
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let already_installed = installed_lower
+                .iter()
+                .any(|f| f.contains(&slug_lower) || (!title_token.is_empty() && f.contains(&title_token)));
+            let is_installing = self.installing_shader_slugs.contains(&hit.slug);
+
+            if let Some(ref icon_url) = hit.icon_url {
+                if !icon_url.trim().is_empty() {
+                    self.request_mod_icon(ctx.clone(), icon_url);
+                }
+            }
+            let icon_tex = hit
+                .icon_url
+                .as_deref()
+                .and_then(|u| self.mod_icons.get(u))
+                .and_then(|opt| opt.clone());
+
+            theme::card_frame()
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(ref tex) = icon_tex {
+                            ui.add(
+                                egui::Image::new(tex)
+                                    .fit_to_exact_size(egui::vec2(48.0, 48.0))
+                                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL)),
+                            );
+                        } else {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(48.0, 48.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect(
+                                rect,
+                                egui::CornerRadius::same(theme::RADIUS_CONTROL),
+                                theme::BG_HOVER,
+                                egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "✦",
+                                egui::FontId::proportional(20.0),
+                                theme::TEXT_DIM,
+                            );
+                        }
+
+                        ui.add_space(4.0);
+
+                        ui.vertical(|ui| {
+                            ui.set_max_width((ui.available_width() - 124.0).max(160.0));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&hit.title)
+                                        .size(14.5)
+                                        .strong()
+                                        .color(theme::TEXT_BRIGHT),
+                                );
+                                ui.label(
+                                    RichText::new(format!("by {}", hit.author))
+                                        .size(11.5)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            });
+                            ui.label(
+                                RichText::new(&hit.description)
+                                    .size(12.0)
+                                    .color(theme::TEXT_INPUT),
+                            );
+                            ui.label(
+                                RichText::new(format!("{} downloads", format_downloads(hit.downloads)))
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if is_installing {
+                                ui.spinner();
+                            } else if already_installed {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new(
+                                        RichText::new("✓ Installed").color(theme::OK_GREEN),
+                                    )
+                                    .fill(Color32::from_rgb(20, 44, 36))
+                                    .min_size(egui::vec2(96.0, 32.0)),
+                                );
+                            } else {
+                                let btn = egui::Button::new(
+                                    RichText::new("Install")
+                                        .strong()
+                                        .color(Color32::from_rgb(10, 14, 20)),
+                                )
+                                .fill(theme::ACCENT_CYAN)
+                                .min_size(egui::vec2(96.0, 32.0));
+                                if ui.add(btn).clicked() {
+                                    self.install_shader_from_browser(ctx.clone(), hit);
+                                }
+                            }
+                        });
+                    });
+                });
         }
     }
 
