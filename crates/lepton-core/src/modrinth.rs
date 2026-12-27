@@ -15,6 +15,7 @@ use zip::ZipArchive;
 use crate::paths::LeptonPaths;
 
 const MODRINTH_API_BASE: &str = "https://api.modrinth.com/v2";
+const MODERNFIX_FALLBACK_SLUG: &str = "modernfix-mvus";
 const MAX_MOD_ICON_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Extracted display metadata and optional icon bytes from a mod JAR's
@@ -27,10 +28,14 @@ pub struct ModJarMetadata {
     pub icon_png: Option<Vec<u8>>,
 }
 
-/// Returns `true` when an optional optimization-stack mod (currently `modernfix`)
+/// Returns `true` when an optional optimization-stack mod (currently `modernfix` / `modernfix-mvus`)
 /// simply lacks a compatible Modrinth build for the target Minecraft version.
 pub fn is_optional_stack_mod_unavailable(entry: &ResolvedMod) -> bool {
-    entry.slug.eq_ignore_ascii_case("modernfix") && entry.status == ModStatus::Incompatible
+    let is_mf = matches!(
+        entry.slug.to_ascii_lowercase().as_str(),
+        "modernfix" | "modernfix-mvus"
+    );
+    is_mf && entry.status == ModStatus::Incompatible
 }
 
 fn read_zip_bytes_limited(archive: &mut ZipArchive<File>, entry_path: &str, max_bytes: u64) -> Option<Vec<u8>> {
@@ -1019,7 +1024,16 @@ impl ModrinthClient {
         let mut results = Vec::with_capacity(stack.len());
         let mut required_dep_ids = Vec::new();
         for (slug, purpose) in stack {
-            let (entry, deps) = self.resolve_mod_with_deps(slug, purpose, mc_version).await;
+            let (mut entry, mut deps) = self.resolve_mod_with_deps(slug, purpose, mc_version).await;
+            if slug.eq_ignore_ascii_case("modernfix") && entry.status == ModStatus::Incompatible {
+                let (fallback_entry, fallback_deps) = self
+                    .resolve_mod_with_deps(MODERNFIX_FALLBACK_SLUG, purpose, mc_version)
+                    .await;
+                if fallback_entry.status == ModStatus::Resolved {
+                    entry = fallback_entry;
+                    deps = fallback_deps;
+                }
+            }
             results.push(entry);
             required_dep_ids.extend(deps);
         }
@@ -1568,6 +1582,7 @@ pub fn parse_mod_display_info(file_name: &str) -> (String, Option<String>) {
         ("ferritecore", "FerriteCore"),
         ("ferrite-core", "FerriteCore"),
         ("immediatelyfast", "ImmediatelyFast"),
+        ("modernfix-mvus", "ModernFix"),
         ("modernfix", "ModernFix"),
         ("sodium", "Sodium"),
         ("lithium", "Lithium"),
@@ -1991,6 +2006,10 @@ mod tests {
 
         mf.status = ModStatus::Error;
         assert!(!is_optional_stack_mod_unavailable(&mf));
+
+        let mut mf_fork = ResolvedMod::pending("modernfix-mvus", "RAM & load-time optimizations");
+        mf_fork.status = ModStatus::Incompatible;
+        assert!(is_optional_stack_mod_unavailable(&mf_fork));
 
         let mut sodium = ResolvedMod::pending("sodium", "Rendering");
         sodium.status = ModStatus::Incompatible;
