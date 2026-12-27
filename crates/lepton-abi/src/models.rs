@@ -51,6 +51,56 @@ pub struct VersionSummary {
     pub sha1: Option<String>,
 }
 
+/// Mod loader family for a Prism-style instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ModLoader {
+    #[default]
+    Fabric,
+    LegacyFabric,
+    Vanilla,
+}
+
+impl ModLoader {
+    /// Human-readable loader label shown in UI badges.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            ModLoader::Fabric => "Fabric",
+            ModLoader::LegacyFabric => "Legacy Fabric",
+            ModLoader::Vanilla => "Vanilla",
+        }
+    }
+
+    /// Automatically selects the appropriate loader family for a Minecraft version:
+    /// `>= 1.14` routes to Fabric; `< 1.14` (e.g., `1.8.9`, `1.12.2`) routes to Legacy Fabric.
+    pub fn recommended_for_mc_version(mc_version: &str) -> Self {
+        let mut parts = mc_version.trim().split('.');
+        let Some(major) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+            return ModLoader::Fabric;
+        };
+        let minor = parts
+            .next()
+            .and_then(|p| {
+                let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+                digits.parse::<u32>().ok()
+            })
+            .unwrap_or(0);
+        if major == 1 && minor < 14 {
+            ModLoader::LegacyFabric
+        } else {
+            ModLoader::Fabric
+        }
+    }
+
+    /// Modrinth loader filter tag when searching/resolving mods.
+    pub fn modrinth_loader_tag(&self) -> Option<&'static str> {
+        match self {
+            ModLoader::Fabric | ModLoader::LegacyFabric => Some("fabric"),
+            ModLoader::Vanilla => None,
+        }
+    }
+}
+
 /// Fabric Meta loader version entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FabricLoaderVersion {
@@ -79,12 +129,18 @@ pub enum ModStatus {
     Error,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Resolved Modrinth artifact metadata with pinned checksums.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedMod {
     pub slug: String,
     pub purpose: String,
     pub status: ModStatus,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub project_id: Option<String>,
     pub version_id: Option<String>,
     pub version_number: Option<String>,
@@ -102,6 +158,7 @@ impl ResolvedMod {
             slug: slug.into(),
             purpose: purpose.into(),
             status: ModStatus::NotChecked,
+            enabled: true,
             project_id: None,
             version_id: None,
             version_number: None,
@@ -115,15 +172,50 @@ impl ResolvedMod {
     }
 }
 
-/// Metadata persisted per Fabric instance (`instance.json`).
+/// Live Modrinth search result displayed in the 1-click Mod Browser.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModSearchHit {
+    pub project_id: String,
+    pub slug: String,
+    pub title: String,
+    pub description: String,
+    pub author: String,
+    pub downloads: u64,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+}
+
+/// Local JAR entry discovered in `<game_dir>/mods/` (supports `.jar` and `.jar.disabled`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledModEntry {
+    pub file_name: String,
+    pub enabled: bool,
+    pub size_bytes: u64,
+    pub path: String,
+}
+
+/// Prism-style metadata persisted per instance (`instance.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstanceConfig {
     pub id: String,
     pub name: String,
-    pub mc_version: String,
-    pub fabric_loader_version: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(alias = "mc_version")]
+    pub minecraft_version: String,
+    #[serde(default)]
+    pub loader: ModLoader,
+    #[serde(default, alias = "fabric_loader_version")]
+    pub loader_version: Option<String>,
     pub game_dir: String,
+    #[serde(default)]
     pub mods: Vec<ResolvedMod>,
+    #[serde(default)]
+    pub last_played: Option<u64>,
+    #[serde(default)]
+    pub total_playtime: u64,
 }
 
 /// Host memory snapshot used for safe heap tuning and Danger Zone validation.

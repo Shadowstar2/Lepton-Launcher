@@ -110,10 +110,23 @@ impl LeptonPaths {
         self.version_dir(mc_version).join("natives")
     }
 
-    /// Returns the cached path for a Fabric loader profile JSON.
+    /// Returns the cached path for a Fabric or Legacy Fabric loader profile JSON.
     pub fn fabric_profile_path(&self, mc_version: &str, loader_version: &str) -> PathBuf {
+        self.loader_profile_path(mc_version, loader_version, lepton_abi::ModLoader::Fabric)
+    }
+
+    pub fn loader_profile_path(
+        &self,
+        mc_version: &str,
+        loader_version: &str,
+        loader: lepton_abi::ModLoader,
+    ) -> PathBuf {
+        let prefix = match loader {
+            lepton_abi::ModLoader::LegacyFabric => "legacy-fabric-loader",
+            _ => "fabric-loader",
+        };
         self.version_dir(mc_version)
-            .join(format!("fabric-loader-{loader_version}-{mc_version}.json"))
+            .join(format!("{prefix}-{loader_version}-{mc_version}.json"))
     }
 
     /// Returns the path to an asset index JSON inside `assets/indexes/`.

@@ -1,20 +1,23 @@
 use lepton_abi::{
     AccountSession, AuthMode, DangerZoneConfig, InstanceConfig, LaunchSpec, LauncherConfig,
-    LeptonError, ResolvedMod, Result, CURATED_OPTIMIZATION_MOD_SLUGS, DEFAULT_MC_VERSION,
+    LeptonError, ModLoader, ResolvedMod, Result, CURATED_OPTIMIZATION_MOD_SLUGS,
+    DEFAULT_MC_VERSION,
 };
 use reqwest::Client;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::fabric::{build_classpath, merge_and_dedup_libraries, FabricClient};
+use crate::fabric::{build_classpath, merge_and_dedup_libraries_for, FabricClient};
 use crate::jvm::{
     assemble_launch_arguments, build_jvm_settings, detect_system_memory, probe_java_version,
     resolve_java_executable, LAUNCHER_BRAND,
 };
 use crate::modrinth::ModrinthClient;
 use crate::mojang::{
-    current_mojang_os_arch, current_mojang_os_name, extract_natives, MojangClient,
+    current_mojang_os_arch, current_mojang_os_name, extract_natives,
+    resolve_vanilla_library_entries, MojangClient,
 };
 use crate::paths::LeptonPaths;
 
@@ -22,7 +25,7 @@ use crate::paths::LeptonPaths;
 #[derive(Debug, Clone)]
 pub enum BootStage {
     ResolvingManifest,
-    ResolvingFabric,
+    ResolvingLoader(ModLoader),
     DownloadingClientJar,
     DownloadingLibraries { done: usize, total: usize },
     ExtractingNatives,
@@ -35,7 +38,9 @@ impl BootStage {
     pub fn label(&self) -> String {
         match self {
             BootStage::ResolvingManifest => "Resolving manifest...".to_string(),
-            BootStage::ResolvingFabric => "Resolving Fabric profile...".to_string(),
+            BootStage::ResolvingLoader(loader) => {
+                format!("Resolving {} profile...", loader.display_name())
+            }
             BootStage::DownloadingClientJar => "Downloading Minecraft client JAR...".to_string(),
             BootStage::DownloadingLibraries { done, total } => {
                 format!("Downloading libraries {done}/{total}")
@@ -53,7 +58,7 @@ impl BootStage {
     pub fn fraction(&self) -> f32 {
         match self {
             BootStage::ResolvingManifest => 0.05,
-            BootStage::ResolvingFabric => 0.12,
+            BootStage::ResolvingLoader(_) => 0.12,
             BootStage::DownloadingClientJar => 0.20,
             BootStage::DownloadingLibraries { done, total } => {
                 let ratio = if *total == 0 {
@@ -78,23 +83,145 @@ impl BootStage {
     }
 }
 
-/// Creates the default Fabric instance populated with the 6 curated mod slots.
+/// Converts a display instance name into a safe filesystem ID slug.
+pub fn slugify_instance_id(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        format!("instance-{}", &uuid::Uuid::new_v4().simple().to_string()[..6])
+    } else {
+        trimmed
+    }
+}
+
+/// Creates a curated default Fabric or Legacy Fabric instance.
 pub fn default_instance(paths: &LeptonPaths, mc_version: &str) -> InstanceConfig {
-    let id = format!("fabric-{mc_version}");
+    let loader = ModLoader::recommended_for_mc_version(mc_version);
+    let id = format!("{}-{mc_version}", match loader {
+        ModLoader::LegacyFabric => "legacy-fabric",
+        ModLoader::Vanilla => "vanilla",
+        ModLoader::Fabric => "fabric",
+    });
     let game_dir = paths.instance_dir(&id).join(".minecraft");
-    let mods = CURATED_OPTIMIZATION_MOD_SLUGS
-        .iter()
-        .map(|(slug, purpose)| ResolvedMod::pending(*slug, *purpose))
-        .collect();
+    let mods = if loader == ModLoader::Vanilla {
+        Vec::new()
+    } else {
+        CURATED_OPTIMIZATION_MOD_SLUGS
+            .iter()
+            .map(|(slug, purpose)| ResolvedMod::pending(*slug, *purpose))
+            .collect()
+    };
 
     InstanceConfig {
         id,
-        name: format!("Lepton Fabric {mc_version}"),
-        mc_version: mc_version.to_string(),
-        fabric_loader_version: None,
+        name: format!("Lepton {} {mc_version}", loader.display_name()),
+        icon: Some("lepton".to_string()),
+        minecraft_version: mc_version.to_string(),
+        loader,
+        loader_version: None,
         game_dir: game_dir.display().to_string(),
         mods,
+        last_played: None,
+        total_playtime: 0,
     }
+}
+
+/// Creates and persists a new Prism-style instance with a unique directory ID.
+pub fn create_instance(
+    paths: &LeptonPaths,
+    name: &str,
+    mc_version: &str,
+    loader: ModLoader,
+    icon: Option<String>,
+    include_optimization_stack: bool,
+) -> Result<InstanceConfig> {
+    paths.ensure_dirs()?;
+    let base_id = slugify_instance_id(name);
+    let mut id = base_id.clone();
+    let mut suffix = 2u32;
+    while paths.instance_dir(&id).join("instance.json").exists() {
+        id = format!("{base_id}-{suffix}");
+        suffix += 1;
+    }
+
+    let game_dir = paths.instance_dir(&id).join(".minecraft");
+    let mods = if include_optimization_stack && loader != ModLoader::Vanilla {
+        CURATED_OPTIMIZATION_MOD_SLUGS
+            .iter()
+            .map(|(slug, purpose)| ResolvedMod::pending(*slug, *purpose))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let inst = InstanceConfig {
+        id,
+        name: name.trim().to_string(),
+        icon: icon.or_else(|| Some("lepton".to_string())),
+        minecraft_version: mc_version.trim().to_string(),
+        loader,
+        loader_version: None,
+        game_dir: game_dir.display().to_string(),
+        mods,
+        last_played: None,
+        total_playtime: 0,
+    };
+    save_instance(paths, &inst)?;
+    Ok(inst)
+}
+
+/// Lists all persisted instances under `<data_dir>/instances/*/instance.json`.
+pub fn list_instances(paths: &LeptonPaths) -> Result<Vec<InstanceConfig>> {
+    paths.ensure_dirs()?;
+    let mut instances = Vec::new();
+    for entry in fs::read_dir(&paths.instances_dir)? {
+        let entry = entry?;
+        let meta_path = entry.path().join("instance.json");
+        if !meta_path.exists() {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&meta_path) {
+            if let Ok(inst) = serde_json::from_str::<InstanceConfig>(&raw) {
+                instances.push(inst);
+            }
+        }
+    }
+    instances.sort_by(|a, b| {
+        b.last_played
+            .unwrap_or(0)
+            .cmp(&a.last_played.unwrap_or(0))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(instances)
+}
+
+/// Deletes an instance folder and all instance-local files.
+pub fn delete_instance(paths: &LeptonPaths, instance_id: &str) -> Result<()> {
+    let dir = paths.instance_dir(instance_id);
+    if dir.exists() {
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// Records the current Unix timestamp as `last_played` and persists `instance.json`.
+pub fn touch_last_played(paths: &LeptonPaths, instance: &mut InstanceConfig) -> Result<()> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    instance.last_played = Some(now);
+    save_instance(paths, instance)
 }
 
 pub fn load_config(paths: &LeptonPaths) -> LauncherConfig {
@@ -117,20 +244,15 @@ pub fn load_or_create_default_instance(
     paths: &LeptonPaths,
     mc_version: &str,
 ) -> Result<InstanceConfig> {
-    paths.ensure_dirs()?;
+    let existing = list_instances(paths)?;
+    if let Some(first) = existing.into_iter().next() {
+        return Ok(first);
+    }
     let ver = if mc_version.trim().is_empty() {
         DEFAULT_MC_VERSION
     } else {
         mc_version.trim()
     };
-    let id = format!("fabric-{ver}");
-    let meta_path = paths.instance_dir(&id).join("instance.json");
-    if meta_path.exists() {
-        let raw = fs::read_to_string(&meta_path)?;
-        if let Ok(inst) = serde_json::from_str::<InstanceConfig>(&raw) {
-            return Ok(inst);
-        }
-    }
     let inst = default_instance(paths, ver);
     save_instance(paths, &inst)?;
     Ok(inst)
@@ -145,14 +267,7 @@ pub fn save_instance(paths: &LeptonPaths, instance: &InstanceConfig) -> Result<(
     Ok(())
 }
 
-/// Executes the full Milestone 2 boot preparation pipeline:
-/// 1. Verifies Java runtime availability.
-/// 2. Fetches & caches Mojang version JSON and client JAR.
-/// 3. Resolves Fabric loader & profile JSON, deduplicating libraries with Fabric precedence.
-/// 4. Downloads libraries concurrently with SHA-1 verification & extracts native JARs.
-/// 5. Downloads asset index & missing asset objects concurrently with SHA-1 verification.
-/// 6. Syncs the curated Modrinth Fabric optimization stack into `<game_dir>/mods`.
-/// 7. Builds the complete OS-specific classpath and assembled JVM/game arguments.
+/// Executes the full Milestone 2/3 boot preparation pipeline for Fabric, Legacy Fabric, or Vanilla.
 pub async fn prepare_full_boot_spec<F>(
     http: &Client,
     paths: &LeptonPaths,
@@ -170,7 +285,7 @@ where
     let java_exec = resolve_java_executable(danger_zone);
     let java_major = probe_java_version(&java_exec).ok_or_else(|| {
         LeptonError::JavaNotFound(format!(
-            "Java executable '{java_exec}' could not be executed. Install Java 21+ or set a custom Java path in Settings -> Danger Zone."
+            "Java executable '{java_exec}' could not be executed. Install Java or set a custom Java path in Settings -> Danger Zone."
         ))
     })?;
 
@@ -186,35 +301,57 @@ where
     // 1. Mojang version JSON
     stage_cb(BootStage::ResolvingManifest);
     let vanilla_version = mojang
-        .fetch_and_cache_version_json(paths, &instance.mc_version)
+        .fetch_and_cache_version_json(paths, &instance.minecraft_version)
         .await?;
 
-    // 2. Fabric loader + profile JSON
-    stage_cb(BootStage::ResolvingFabric);
-    let loader_version = match instance.fabric_loader_version.clone() {
-        Some(v) if !v.trim().is_empty() => v,
-        _ => {
-            let latest = fabric.resolve_latest_stable(&instance.mc_version).await?;
-            instance.fabric_loader_version = Some(latest.version.clone());
-            save_instance(paths, instance)?;
-            latest.version
-        }
+    // 2. Optional Fabric / Legacy Fabric loader profile JSON
+    let loader_profile = if instance.loader == ModLoader::Vanilla {
+        None
+    } else {
+        stage_cb(BootStage::ResolvingLoader(instance.loader));
+        let loader_version = match instance.loader_version.clone() {
+            Some(v) if !v.trim().is_empty() => v,
+            _ => {
+                let latest = fabric
+                    .resolve_latest_stable_for(&instance.minecraft_version, instance.loader)
+                    .await?;
+                instance.loader_version = Some(latest.version.clone());
+                save_instance(paths, instance)?;
+                latest.version
+            }
+        };
+        let profile = fabric
+            .fetch_and_cache_profile_for(
+                paths,
+                &instance.minecraft_version,
+                &loader_version,
+                instance.loader,
+            )
+            .await?;
+        Some(profile)
     };
-    let fabric_profile = fabric
-        .fetch_and_cache_profile(paths, &instance.mc_version, &loader_version)
-        .await?;
 
     // 3. Vanilla client JAR
     stage_cb(BootStage::DownloadingClientJar);
     let client_jar = mojang.ensure_client_jar(paths, &vanilla_version).await?;
 
-    // 4. Merged libraries (Fabric overrides vanilla by group:artifact)
-    let merged_libs = merge_and_dedup_libraries(
-        &vanilla_version.libraries,
-        &fabric_profile.libraries,
-        os_name,
-        os_arch,
-    );
+    // 4. Merged libraries (Fabric / Legacy Fabric overrides vanilla by group:artifact)
+    let merged_libs = if let Some(ref profile) = loader_profile {
+        merge_and_dedup_libraries_for(
+            &vanilla_version.libraries,
+            &profile.libraries,
+            os_name,
+            os_arch,
+            instance.loader,
+        )
+    } else {
+        vanilla_version
+            .libraries
+            .iter()
+            .flat_map(|l| resolve_vanilla_library_entries(l, os_name, os_arch))
+            .collect()
+    };
+
     let lib_cb = std::sync::Arc::clone(&stage_cb);
     let downloaded_libs = mojang
         .download_libraries(paths, &merged_libs, move |done, total| {
@@ -224,7 +361,7 @@ where
 
     // 5. Extract native libraries
     stage_cb(BootStage::ExtractingNatives);
-    let natives_dir = paths.natives_dir(&instance.mc_version);
+    let natives_dir = paths.natives_dir(&instance.minecraft_version);
     extract_natives(&downloaded_libs.native_jars, &natives_dir)?;
 
     // 6. Asset index & concurrent object downloads
@@ -238,14 +375,16 @@ where
         })
         .await?;
 
-    // 7. Curated optimization mod stack
-    stage_cb(BootStage::SyncingMods);
-    let game_dir = Path::new(&instance.game_dir);
-    let synced_mods = modrinth
-        .sync_curated_stack(paths, game_dir, &instance.mc_version)
-        .await;
-    instance.mods = synced_mods;
-    save_instance(paths, instance)?;
+    // 7. Curated optimization stack sync (only when enabled on Fabric / Legacy Fabric instances)
+    if instance.loader != ModLoader::Vanilla && !instance.mods.is_empty() {
+        stage_cb(BootStage::SyncingMods);
+        let game_dir = Path::new(&instance.game_dir);
+        let synced_mods = modrinth
+            .sync_curated_stack(paths, game_dir, &instance.minecraft_version)
+            .await;
+        instance.mods = synced_mods;
+        save_instance(paths, instance)?;
+    }
 
     // 8. Classpath & full JVM/game argument assembly
     let mut classpath_jars = downloaded_libs.classpath_jars;
@@ -261,9 +400,22 @@ where
         AuthMode::DeveloperOffline => "legacy".to_string(),
     };
 
+    let version_name = loader_profile
+        .as_ref()
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| vanilla_version.id.clone());
+    let main_class = loader_profile
+        .as_ref()
+        .map(|p| p.main_class.clone())
+        .unwrap_or_else(|| vanilla_version.main_class.clone());
+    let legacy_game_args = loader_profile
+        .as_ref()
+        .and_then(|p| p.minecraft_arguments.as_deref())
+        .or(vanilla_version.minecraft_arguments.as_deref());
+
     let mut vars: HashMap<&str, String> = HashMap::new();
     vars.insert("auth_player_name", session.username.clone());
-    vars.insert("version_name", fabric_profile.id.clone());
+    vars.insert("version_name", version_name);
     vars.insert("game_directory", instance.game_dir.clone());
     vars.insert("assets_root", paths.assets_dir.display().to_string());
     vars.insert("assets_index_name", vanilla_version.asset_index.id.clone());
@@ -289,25 +441,26 @@ where
     let (jvm_args, game_args) = assemble_launch_arguments(
         &jvm.args,
         vanilla_version.arguments.as_ref(),
-        fabric_profile.arguments.as_ref(),
-        vanilla_version.minecraft_arguments.as_deref(),
+        loader_profile.as_ref().and_then(|p| p.arguments.as_ref()),
+        legacy_game_args,
         os_name,
         os_arch,
         &vars,
     );
 
+    touch_last_played(paths, instance)?;
     stage_cb(BootStage::LaunchingDaemon);
 
     Ok(LaunchSpec {
         instance_id: instance.id.clone(),
         instance_name: instance.name.clone(),
-        mc_version: instance.mc_version.clone(),
-        fabric_loader_version: instance.fabric_loader_version.clone(),
+        mc_version: instance.minecraft_version.clone(),
+        fabric_loader_version: instance.loader_version.clone(),
         game_dir: instance.game_dir.clone(),
         logs_dir: paths.logs_dir.display().to_string(),
         java_executable: jvm.java_executable,
         jvm_args,
-        main_class: fabric_profile.main_class,
+        main_class,
         game_args,
         player_name: session.username.clone(),
         player_uuid: session.uuid,
@@ -327,17 +480,18 @@ pub fn build_launch_spec(
     let java_major = probe_java_version(&java_exec).unwrap_or(21);
     let jvm = build_jvm_settings(danger_zone, java_major, mem.total_mb)?;
 
-    let main_class = if instance.fabric_loader_version.is_some() {
-        "net.fabricmc.loader.impl.launch.knot.KnotClient".to_string()
-    } else {
-        "net.minecraft.client.main.Main".to_string()
+    let main_class = match instance.loader {
+        ModLoader::Vanilla => "net.minecraft.client.main.Main".to_string(),
+        ModLoader::Fabric | ModLoader::LegacyFabric => {
+            "net.fabricmc.loader.impl.launch.knot.KnotClient".to_string()
+        }
     };
 
     let version_tag = instance
-        .fabric_loader_version
+        .loader_version
         .as_ref()
-        .map(|l| format!("fabric-loader-{l}-{}", instance.mc_version))
-        .unwrap_or_else(|| instance.mc_version.clone());
+        .map(|l| format!("fabric-loader-{l}-{}", instance.minecraft_version))
+        .unwrap_or_else(|| instance.minecraft_version.clone());
 
     let game_args = vec![
         "--username".to_string(),
@@ -365,8 +519,8 @@ pub fn build_launch_spec(
     Ok(LaunchSpec {
         instance_id: instance.id.clone(),
         instance_name: instance.name.clone(),
-        mc_version: instance.mc_version.clone(),
-        fabric_loader_version: instance.fabric_loader_version.clone(),
+        mc_version: instance.minecraft_version.clone(),
+        fabric_loader_version: instance.loader_version.clone(),
         game_dir: instance.game_dir.clone(),
         logs_dir: paths.logs_dir.display().to_string(),
         java_executable: jvm.java_executable,
@@ -377,4 +531,59 @@ pub fn build_launch_spec(
         player_uuid: session.uuid,
         auth_mode: session.mode,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_json_persists_prism_fields_and_loads_legacy_aliases() {
+        let root = std::env::temp_dir().join(format!(
+            "lepton-inst-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = LeptonPaths::from_roots(
+            root.join("config"),
+            root.join("data"),
+            root.join("cache"),
+        );
+
+        let created = create_instance(
+            &paths,
+            "Hypixel 1.8.9",
+            "1.8.9",
+            ModLoader::LegacyFabric,
+            Some("lightning".to_string()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(created.id, "hypixel-1-8-9");
+        assert_eq!(created.loader, ModLoader::LegacyFabric);
+
+        let loaded = list_instances(&paths).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "Hypixel 1.8.9");
+        assert_eq!(loaded[0].minecraft_version, "1.8.9");
+        assert_eq!(loaded[0].icon.as_deref(), Some("lightning"));
+
+        // Verify backwards compatibility with Milestone 1/2 `mc_version` / `fabric_loader_version`.
+        let legacy_json = r#"{
+            "id": "fabric-1.21.4",
+            "name": "Legacy Schema",
+            "mc_version": "1.21.4",
+            "fabric_loader_version": "0.16.9",
+            "game_dir": "C:/game",
+            "mods": []
+        }"#;
+        let parsed: InstanceConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.minecraft_version, "1.21.4");
+        assert_eq!(parsed.loader_version.as_deref(), Some("0.16.9"));
+        assert_eq!(parsed.loader, ModLoader::Fabric);
+
+        delete_instance(&paths, &created.id).unwrap();
+        assert!(list_instances(&paths).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

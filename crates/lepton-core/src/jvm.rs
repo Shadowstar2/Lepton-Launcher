@@ -471,4 +471,55 @@ mod tests {
             vec!["--username", "LeptonDev", "--accessToken", "0", "--userType", "legacy"]
         );
     }
+
+    #[test]
+    fn expands_legacy_minecraft_arguments_for_1_8_9() {
+        let mut vars = HashMap::new();
+        vars.insert("auth_player_name", "LeptonDev".to_string());
+        vars.insert("version_name", "legacy-fabric-loader-0.16.9-1.8.9".to_string());
+        vars.insert("game_directory", "C:\\mc189".to_string());
+        vars.insert("assets_root", "C:\\assets".to_string());
+        vars.insert("assets_index_name", "1.8".to_string());
+        vars.insert("auth_uuid", "abcdef".to_string());
+        vars.insert("auth_access_token", "0".to_string());
+        vars.insert("user_type", "legacy".to_string());
+        vars.insert("version_type", "release".to_string());
+        vars.insert("natives_directory", "C:\\natives189".to_string());
+        vars.insert("classpath", "legacy.jar;1.8.9.jar".to_string());
+
+        let legacy = "--username ${auth_player_name} --version ${version_name} --gameDir ${game_directory} --assetsDir ${assets_root} --assetIndex ${assets_index_name} --uuid ${auth_uuid} --accessToken ${auth_access_token} --userType ${user_type}";
+        let (jvm_args, game_args) = assemble_launch_arguments(
+            &["-Xmx512M".to_string()],
+            None,
+            None,
+            Some(legacy),
+            "windows",
+            "x86_64",
+            &vars,
+        );
+
+        assert!(jvm_args.contains(&"-Djava.library.path=C:\\natives189".to_string()));
+        assert!(jvm_args.contains(&"legacy.jar;1.8.9.jar".to_string()));
+        assert_eq!(
+            game_args,
+            vec![
+                "--username",
+                "LeptonDev",
+                "--version",
+                "legacy-fabric-loader-0.16.9-1.8.9",
+                "--gameDir",
+                "C:\\mc189",
+                "--assetsDir",
+                "C:\\assets",
+                "--assetIndex",
+                "1.8",
+                "--uuid",
+                "abcdef",
+                "--accessToken",
+                "0",
+                "--userType",
+                "legacy",
+            ]
+        );
+    }
 }

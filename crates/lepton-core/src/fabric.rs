@@ -1,4 +1,4 @@
-use lepton_abi::{FabricLoaderVersion, LeptonError, Result};
+use lepton_abi::{FabricLoaderVersion, LeptonError, ModLoader, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -11,10 +11,28 @@ use crate::mojang::{
 };
 use crate::paths::LeptonPaths;
 
-const FABRIC_META_BASE: &str = "https://meta.fabricmc.net/v2";
+pub const FABRIC_META_BASE: &str = "https://meta.fabricmc.net/v2";
+pub const LEGACY_FABRIC_META_BASE: &str = "https://meta.legacyfabric.net/v2";
 const FABRIC_MAVEN_DEFAULT: &str = "https://maven.fabricmc.net";
+const LEGACY_FABRIC_MAVEN_DEFAULT: &str = "https://maven.legacyfabric.net";
 
-/// Typed representation of Fabric Meta's `/profile/json` response.
+/// Returns the appropriate Fabric Meta API base URL for `loader`.
+pub fn meta_base_for_loader(loader: ModLoader) -> &'static str {
+    match loader {
+        ModLoader::LegacyFabric => LEGACY_FABRIC_META_BASE,
+        _ => FABRIC_META_BASE,
+    }
+}
+
+/// Returns the default Maven base URL for `loader`.
+pub fn maven_base_for_loader(loader: ModLoader) -> &'static str {
+    match loader {
+        ModLoader::LegacyFabric => LEGACY_FABRIC_MAVEN_DEFAULT,
+        _ => FABRIC_MAVEN_DEFAULT,
+    }
+}
+
+/// Typed representation of Fabric / Legacy Fabric Meta's `/profile/json` response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FabricProfileJson {
     pub id: String,
@@ -24,6 +42,8 @@ pub struct FabricProfileJson {
     pub main_class: String,
     #[serde(default)]
     pub arguments: Option<MojangArguments>,
+    #[serde(rename = "minecraftArguments", default)]
+    pub minecraft_arguments: Option<String>,
     #[serde(default)]
     pub libraries: Vec<FabricLibrary>,
 }
@@ -39,7 +59,7 @@ pub struct FabricLibrary {
     pub size: Option<u64>,
 }
 
-/// Client for resolving Fabric loader versions and launch profiles.
+/// Client for resolving Fabric and Legacy Fabric loader versions and launch profiles.
 #[derive(Clone)]
 pub struct FabricClient {
     http: Client,
@@ -55,9 +75,19 @@ impl FabricClient {
         Self { http }
     }
 
-    /// Lists available Fabric loaders for a given Minecraft version.
+    /// Lists available Fabric loaders for a modern Minecraft version (`>= 1.14`).
     pub async fn list_loaders(&self, mc_version: &str) -> Result<Vec<FabricLoaderVersion>> {
-        let url = format!("{FABRIC_META_BASE}/versions/loader/{mc_version}");
+        self.list_loaders_for(mc_version, ModLoader::Fabric).await
+    }
+
+    /// Lists available loader versions for `Fabric` or `LegacyFabric`.
+    pub async fn list_loaders_for(
+        &self,
+        mc_version: &str,
+        loader: ModLoader,
+    ) -> Result<Vec<FabricLoaderVersion>> {
+        let base = meta_base_for_loader(loader);
+        let url = format!("{base}/versions/loader/{mc_version}");
         let resp = self
             .http
             .get(&url)
@@ -66,7 +96,8 @@ impl FabricClient {
             .map_err(|e| LeptonError::Http(e.to_string()))?;
         if !resp.status().is_success() {
             return Err(LeptonError::Fabric(format!(
-                "Fabric loader query failed ({}) for Minecraft {mc_version}",
+                "{} loader query failed ({}) for Minecraft {mc_version}",
+                loader.display_name(),
                 resp.status()
             )));
         }
@@ -79,7 +110,17 @@ impl FabricClient {
 
     /// Resolves the latest stable Fabric loader version for `mc_version`.
     pub async fn resolve_latest_stable(&self, mc_version: &str) -> Result<FabricLoaderVersion> {
-        let loaders = self.list_loaders(mc_version).await?;
+        self.resolve_latest_stable_for(mc_version, ModLoader::Fabric)
+            .await
+    }
+
+    /// Resolves the latest stable loader build for `Fabric` or `LegacyFabric`.
+    pub async fn resolve_latest_stable_for(
+        &self,
+        mc_version: &str,
+        loader: ModLoader,
+    ) -> Result<FabricLoaderVersion> {
+        let loaders = self.list_loaders_for(mc_version, loader).await?;
         loaders
             .iter()
             .find(|l| l.stable)
@@ -87,7 +128,8 @@ impl FabricClient {
             .or_else(|| loaders.into_iter().next())
             .ok_or_else(|| {
                 LeptonError::Fabric(format!(
-                    "No Fabric loader builds found for Minecraft {mc_version}"
+                    "No {} loader builds found for Minecraft {mc_version}",
+                    loader.display_name()
                 ))
             })
     }
@@ -98,8 +140,19 @@ impl FabricClient {
         mc_version: &str,
         loader_version: &str,
     ) -> Result<serde_json::Value> {
-        let url =
-            format!("{FABRIC_META_BASE}/versions/loader/{mc_version}/{loader_version}/profile/json");
+        self.fetch_profile_json_for(mc_version, loader_version, ModLoader::Fabric)
+            .await
+    }
+
+    /// Fetches the raw Fabric or Legacy Fabric launcher profile JSON.
+    pub async fn fetch_profile_json_for(
+        &self,
+        mc_version: &str,
+        loader_version: &str,
+        loader: ModLoader,
+    ) -> Result<serde_json::Value> {
+        let base = meta_base_for_loader(loader);
+        let url = format!("{base}/versions/loader/{mc_version}/{loader_version}/profile/json");
         let resp = self
             .http
             .get(&url)
@@ -108,7 +161,8 @@ impl FabricClient {
             .map_err(|e| LeptonError::Http(e.to_string()))?;
         if !resp.status().is_success() {
             return Err(LeptonError::Fabric(format!(
-                "Fabric profile JSON query failed ({}) for {mc_version}/{loader_version}",
+                "{} profile JSON query failed ({}) for {mc_version}/{loader_version}",
+                loader.display_name(),
                 resp.status()
             )));
         }
@@ -124,7 +178,19 @@ impl FabricClient {
         mc_version: &str,
         loader_version: &str,
     ) -> Result<FabricProfileJson> {
-        let cached = paths.fabric_profile_path(mc_version, loader_version);
+        self.fetch_and_cache_profile_for(paths, mc_version, loader_version, ModLoader::Fabric)
+            .await
+    }
+
+    /// Fetches and caches the typed Fabric or Legacy Fabric profile JSON on disk.
+    pub async fn fetch_and_cache_profile_for(
+        &self,
+        paths: &LeptonPaths,
+        mc_version: &str,
+        loader_version: &str,
+        loader: ModLoader,
+    ) -> Result<FabricProfileJson> {
+        let cached = paths.loader_profile_path(mc_version, loader_version, loader);
         if cached.exists() {
             if let Ok(raw) = fs::read_to_string(&cached) {
                 if let Ok(parsed) = serde_json::from_str::<FabricProfileJson>(&raw) {
@@ -133,7 +199,9 @@ impl FabricClient {
             }
         }
 
-        let value = self.fetch_profile_json(mc_version, loader_version).await?;
+        let value = self
+            .fetch_profile_json_for(mc_version, loader_version, loader)
+            .await?;
         let parsed: FabricProfileJson = serde_json::from_value(value.clone())?;
         LeptonPaths::ensure_parent(&cached)?;
         fs::write(&cached, serde_json::to_string_pretty(&value)?)?;
@@ -141,13 +209,29 @@ impl FabricClient {
     }
 }
 
-/// Merges vanilla and Fabric libraries, deduplicating by Maven key (`group:artifact` or
-/// `group:artifact:classifier`) so Fabric's library versions take precedence.
+/// Merges vanilla and Fabric/Legacy Fabric libraries, deduplicating by Maven key
+/// so loader library versions take precedence over vanilla versions.
 pub fn merge_and_dedup_libraries(
     vanilla_libs: &[MojangLibrary],
     fabric_libs: &[FabricLibrary],
     os_name: &str,
     os_arch: &str,
+) -> Vec<ResolvedLibrary> {
+    merge_and_dedup_libraries_for(
+        vanilla_libs,
+        fabric_libs,
+        os_name,
+        os_arch,
+        ModLoader::Fabric,
+    )
+}
+
+pub fn merge_and_dedup_libraries_for(
+    vanilla_libs: &[MojangLibrary],
+    fabric_libs: &[FabricLibrary],
+    os_name: &str,
+    os_arch: &str,
+    loader: ModLoader,
 ) -> Vec<ResolvedLibrary> {
     let mut order: Vec<String> = Vec::new();
     let mut map: HashMap<String, ResolvedLibrary> = HashMap::new();
@@ -161,7 +245,7 @@ pub fn merge_and_dedup_libraries(
         }
     }
 
-    // Apply Fabric libraries second so they override matching vanilla group:artifact versions.
+    let default_maven = maven_base_for_loader(loader);
     for flib in fabric_libs {
         let Ok(rel_path) = maven_coord_to_rel_path(&flib.name) else {
             continue;
@@ -170,7 +254,7 @@ pub fn merge_and_dedup_libraries(
         let base_url = flib
             .url
             .as_deref()
-            .unwrap_or(FABRIC_MAVEN_DEFAULT)
+            .unwrap_or(default_maven)
             .trim_end_matches('/');
         let resolved = ResolvedLibrary {
             dedup_key: key.clone(),
@@ -204,6 +288,35 @@ pub fn build_classpath(jar_paths: &[PathBuf]) -> String {
 mod tests {
     use super::*;
     use crate::mojang::{LibraryArtifact, LibraryDownloads};
+
+    #[test]
+    fn routes_legacy_fabric_for_pre_1_14_and_fabric_for_modern() {
+        assert_eq!(
+            ModLoader::recommended_for_mc_version("1.8.9"),
+            ModLoader::LegacyFabric
+        );
+        assert_eq!(
+            ModLoader::recommended_for_mc_version("1.12.2"),
+            ModLoader::LegacyFabric
+        );
+        assert_eq!(
+            ModLoader::recommended_for_mc_version("1.13.2"),
+            ModLoader::LegacyFabric
+        );
+        assert_eq!(
+            ModLoader::recommended_for_mc_version("1.14"),
+            ModLoader::Fabric
+        );
+        assert_eq!(
+            ModLoader::recommended_for_mc_version("1.21.4"),
+            ModLoader::Fabric
+        );
+        assert_eq!(
+            meta_base_for_loader(ModLoader::LegacyFabric),
+            LEGACY_FABRIC_META_BASE
+        );
+        assert_eq!(meta_base_for_loader(ModLoader::Fabric), FABRIC_META_BASE);
+    }
 
     #[test]
     fn fabric_libraries_override_vanilla_by_group_artifact() {
