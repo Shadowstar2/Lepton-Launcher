@@ -416,28 +416,44 @@ pub fn ram_slider(
     response
 }
 
+/// Moves the text cursor of an `egui::TextEdit` to the end of `text`.
+pub fn move_caret_to_end(ctx: &egui::Context, id: egui::Id, text: &str) {
+    let end = text.chars().count();
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+        egui::text::CCursor::new(end),
+    )));
+    state.store(ctx, id);
+}
+
 /// Styled dark text input (`#12151C` background, `#262B36` border, cyan when focused).
+/// Moves the caret to the end of existing text whenever the input gains focus.
 pub fn styled_text_edit<'a>(
     ui: &mut egui::Ui,
     text: &'a mut String,
     hint: &str,
     width: f32,
 ) -> egui::Response {
-    ui.scope(|ui| {
-        let visuals = ui.visuals_mut();
-        visuals.extreme_bg_color = BG_INPUT;
-        visuals.widgets.inactive.bg_fill = BG_INPUT;
-        visuals.widgets.inactive.weak_bg_fill = BG_INPUT;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_BUTTON);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
-        ui.add(
-            egui::TextEdit::singleline(text)
-                .hint_text(egui::RichText::new(hint).color(TEXT_DIM))
-                .text_color(TEXT_INPUT)
-                .desired_width(width)
-                .margin(Margin::symmetric(10, 6)),
-        )
-    })
-    .inner
+    let response = ui
+        .scope(|ui| {
+            let visuals = ui.visuals_mut();
+            visuals.extreme_bg_color = BG_INPUT;
+            visuals.widgets.inactive.bg_fill = BG_INPUT;
+            visuals.widgets.inactive.weak_bg_fill = BG_INPUT;
+            visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_BUTTON);
+            visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
+            ui.add(
+                egui::TextEdit::singleline(text)
+                    .hint_text(egui::RichText::new(hint).color(TEXT_DIM))
+                    .text_color(TEXT_INPUT)
+                    .desired_width(width)
+                    .margin(Margin::symmetric(10, 6)),
+            )
+        })
+        .inner;
+    if response.gained_focus() {
+        move_caret_to_end(ui.ctx(), response.id, text);
+    }
+    response
 }

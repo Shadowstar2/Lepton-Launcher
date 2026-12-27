@@ -2953,6 +2953,7 @@ impl LeptonApp {
             );
             if self.focus_mod_search {
                 resp.request_focus();
+                theme::move_caret_to_end(ctx, resp.id, &self.mod_search_query);
                 self.focus_mod_search = false;
             }
             if resp.changed() {
