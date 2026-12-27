@@ -273,6 +273,151 @@ pub fn outline_accent_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui
     response
 }
 
+/// Interactive `Uninstall` button (`#1E222B` fill, `#2E3440` border, red `#EF4444` / `#3B1D22` hover tint).
+pub fn uninstall_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Response {
+    let desired = egui::vec2(width, 32.0_f32);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let bg = if hovered {
+            Color32::from_rgb(59, 29, 34) // #3B1D22
+        } else {
+            BG_HOVER // #1E222B
+        };
+        let border = if hovered {
+            Color32::from_rgb(239, 68, 68) // #EF4444
+        } else {
+            BORDER_BUTTON // #2E3440
+        };
+        let text_col = if hovered {
+            Color32::from_rgb(239, 68, 68)
+        } else {
+            TEXT_PRIMARY
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(RADIUS_CONTROL),
+            bg,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(12.5),
+            text_col,
+        );
+    }
+    response
+}
+
+/// Destructive modal confirmation button (`#3B1D22` fill, `#EF4444` border/text).
+pub fn destructive_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Response {
+    let desired = egui::vec2(width, 32.0_f32);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let bg = if hovered {
+            Color32::from_rgb(92, 34, 42)
+        } else {
+            Color32::from_rgb(59, 29, 34) // #3B1D22
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(RADIUS_CONTROL),
+            bg,
+            Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68)),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(12.5),
+            Color32::from_rgb(254, 226, 226),
+        );
+    }
+    response
+}
+
+/// High-visibility custom RAM slider (`#334155` rail, `#38BDF8` filled progress bar, `#F1F5F9` / `#38BDF8` knob).
+pub fn ram_slider(
+    ui: &mut egui::Ui,
+    value_mb: &mut u64,
+    min_mb: u64,
+    max_mb: u64,
+    step_mb: u64,
+    width: f32,
+) -> egui::Response {
+    let height = 24.0_f32;
+    let desired = egui::vec2(width.max(120.0), height);
+    let (rect, mut response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
+    let knob_radius = 8.0_f32;
+    let track_left = rect.left() + knob_radius;
+    let track_right = rect.right() - knob_radius;
+    let track_span = (track_right - track_left).max(1.0_f32);
+
+    if (response.clicked() || response.dragged()) && ui.is_enabled() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let t = ((pos.x - track_left) / track_span).clamp(0.0_f32, 1.0_f32);
+            let raw = min_mb as f64 + (max_mb - min_mb) as f64 * t as f64;
+            let snapped = ((raw / step_mb as f64).round() as u64)
+                .saturating_mul(step_mb)
+                .clamp(min_mb, max_mb);
+            if snapped != *value_mb {
+                *value_mb = snapped;
+                response.mark_changed();
+            }
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let clamped = (*value_mb).clamp(min_mb, max_mb);
+        let t = (clamped - min_mb) as f32 / (max_mb - min_mb).max(1) as f32;
+        let knob_x = track_left + track_span * t;
+        let center_y = rect.center().y;
+        let rail_h = 6.0_f32;
+
+        // Background rail (#334155)
+        let rail_rect = egui::Rect::from_min_max(
+            egui::pos2(track_left, center_y - rail_h * 0.5_f32),
+            egui::pos2(track_right, center_y + rail_h * 0.5_f32),
+        );
+        ui.painter().rect_filled(
+            rail_rect,
+            CornerRadius::same(3),
+            Color32::from_rgb(51, 65, 85),
+        );
+
+        // Filled progress segment (#38BDF8)
+        let fill_rect = egui::Rect::from_min_max(
+            rail_rect.min,
+            egui::pos2(knob_x, rail_rect.max.y),
+        );
+        ui.painter()
+            .rect_filled(fill_rect, CornerRadius::same(3), ACCENT_CYAN);
+
+        // Crisp handle knob (#F1F5F9 fill, #38BDF8 border)
+        let knob_center = egui::pos2(knob_x, center_y);
+        if response.hovered() || response.dragged() {
+            ui.painter().circle_filled(
+                knob_center,
+                knob_radius + 3.0_f32,
+                Color32::from_rgba_unmultiplied(56, 189, 248, 55),
+            );
+        }
+        ui.painter().circle(
+            knob_center,
+            knob_radius,
+            TEXT_INPUT,
+            Stroke::new(2.0_f32, ACCENT_CYAN),
+        );
+    }
+
+    response
+}
+
 /// Ghost button with muted red tint on hover only (never a bright white box).
 pub fn ghost_danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let desired = egui::vec2(66.0_f32, 26.0_f32);

@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 const MAX_CACHED_MOD_ICONS: usize = 64;
 const MOD_ICON_SIZE: u32 = 48;
+const SEARCH_DEBOUNCE_MS: u64 = 300;
 
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions, ViewportCommand};
 use lepton_abi::{
@@ -23,8 +25,9 @@ use lepton_core::jvm::{
     RAM_SLIDER_MIN_MB, RAM_SLIDER_STEP_MB,
 };
 use lepton_core::modrinth::{
-    delete_installed_mod, delete_installed_shader, list_installed_mods, list_installed_shaders,
-    parse_mod_display_info, toggle_mod_enabled, toggle_shader_enabled, ModrinthClient,
+    delete_installed_mod, delete_installed_shader, filename_matches_slug, list_installed_mods,
+    list_installed_shaders, parse_mod_display_info, toggle_mod_enabled, toggle_shader_enabled,
+    ModrinthClient,
 };
 use lepton_core::mojang::MojangClient;
 use lepton_core::paths::LeptonPaths;
@@ -38,6 +41,7 @@ use crate::APP_ICON_PNG;
 enum ActivePage {
     Instances,
     Mods,
+    Shaders,
     Settings,
 }
 
@@ -45,7 +49,12 @@ enum ActivePage {
 enum ModsSubTab {
     Installed,
     Browse,
-    Shaders,
+}
+
+struct UninstallModTarget {
+    display_name: String,
+    file_name: String,
+    game_dir: PathBuf,
 }
 
 enum WorkerEvent {
@@ -79,6 +88,7 @@ enum WorkerEvent {
     StackSynced {
         count: usize,
         total: usize,
+        failures: Vec<String>,
     },
     LaunchProgress {
         label: String,
@@ -151,8 +161,11 @@ pub struct LeptonApp {
     mod_search_loading: bool,
     mod_search_error: Option<String>,
     mod_search_loaded_for: Option<String>,
+    mod_search_dirty: bool,
+    mod_search_last_input: Option<Instant>,
     focus_mod_search: bool,
     installing_slugs: HashSet<String>,
+    confirm_uninstall_mod: Option<UninstallModTarget>,
     mod_icons: HashMap<String, Option<TextureHandle>>,
     mod_icon_order: VecDeque<String>,
     mod_icons_pending: HashSet<String>,
@@ -165,6 +178,8 @@ pub struct LeptonApp {
     shader_search_loading: bool,
     shader_search_error: Option<String>,
     shader_search_loaded_for: Option<String>,
+    shader_search_dirty: bool,
+    shader_search_last_input: Option<Instant>,
     installing_shader_slugs: HashSet<String>,
 
     // Async messaging
@@ -267,8 +282,11 @@ impl LeptonApp {
             mod_search_loading: false,
             mod_search_error: None,
             mod_search_loaded_for: None,
+            mod_search_dirty: false,
+            mod_search_last_input: None,
             focus_mod_search: false,
             installing_slugs: HashSet::new(),
+            confirm_uninstall_mod: None,
             mod_icons: HashMap::new(),
             mod_icon_order: VecDeque::new(),
             mod_icons_pending: HashSet::new(),
@@ -279,6 +297,8 @@ impl LeptonApp {
             shader_search_loading: false,
             shader_search_error: None,
             shader_search_loaded_for: None,
+            shader_search_dirty: false,
+            shader_search_last_input: None,
             installing_shader_slugs: HashSet::new(),
             tx,
             rx,
@@ -425,12 +445,27 @@ impl LeptonApp {
                     self.mod_notice = Some((err.clone(), theme::ERR_RED));
                     self.status_line = format!("Mod install failed: {err}");
                 }
-                WorkerEvent::StackSynced { count, total } => {
+                WorkerEvent::StackSynced {
+                    count,
+                    total,
+                    failures,
+                } => {
                     self.busy_label = None;
                     self.reload_installed_mods();
-                    let msg = format!("Optimization stack synced: {count}/{total} verified & cached");
-                    self.mod_notice = Some((msg.clone(), theme::OK_GREEN));
-                    self.status_line = msg;
+                    if failures.is_empty() {
+                        let msg = format!(
+                            "Optimization stack synced: {count}/{total} verified & cached"
+                        );
+                        self.mod_notice = Some((msg.clone(), theme::OK_GREEN));
+                        self.status_line = msg;
+                    } else {
+                        let detail = failures.join(" | ");
+                        let msg = format!(
+                            "Synced {count}/{total} mods — failed: {detail}"
+                        );
+                        self.mod_notice = Some((msg.clone(), theme::WARN_AMBER));
+                        self.status_line = msg;
+                    }
                 }
                 WorkerEvent::LaunchProgress { label, fraction } => {
                     self.launch_progress = Some((label.clone(), fraction));
@@ -727,11 +762,28 @@ impl LeptonApp {
                 .iter()
                 .filter(|m| m.status == lepton_abi::ModStatus::Verified)
                 .count();
+            let failures: Vec<String> = mods
+                .iter()
+                .filter(|m| m.status != lepton_abi::ModStatus::Verified)
+                .map(|m| {
+                    format!(
+                        "{}: {}",
+                        m.slug,
+                        m.message
+                            .as_deref()
+                            .unwrap_or("unresolved")
+                    )
+                })
+                .collect();
             let total = mods.len();
             inst.mods = mods;
             let _ = save_instance(&paths, &inst);
             let _ = tx.send(WorkerEvent::InstanceUpdated(inst));
-            let _ = tx.send(WorkerEvent::StackSynced { count, total });
+            let _ = tx.send(WorkerEvent::StackSynced {
+                count,
+                total,
+                failures,
+            });
             ctx.request_repaint();
         });
     }
@@ -928,6 +980,7 @@ impl LeptonApp {
                 for (page, icon, label) in [
                     (ActivePage::Instances, "▦", "Instances"),
                     (ActivePage::Mods, "◈", "Mods"),
+                    (ActivePage::Shaders, "✦", "Shaders"),
                     (ActivePage::Settings, "⚙", "Settings"),
                 ] {
                     let active = self.active_page == page;
@@ -957,7 +1010,7 @@ impl LeptonApp {
                     .min_size(egui::vec2(ui.available_width(), 36.0));
                     if ui.add(btn).clicked() {
                         self.active_page = page;
-                        if page == ActivePage::Mods {
+                        if matches!(page, ActivePage::Mods | ActivePage::Shaders) {
                             self.reload_installed_mods();
                         }
                     }
@@ -1765,21 +1818,27 @@ impl LeptonApp {
 
                     if override_enabled {
                         ui.add_space(6.0);
-                        let resp = ui.add(
-                            egui::Slider::new(&mut slider_val, RAM_SLIDER_MIN_MB..=RAM_SLIDER_MAX_MB)
-                                .step_by(RAM_SLIDER_STEP_MB as f64)
-                                .custom_formatter(|v, _| format!("{:.0} MB", v)),
+                        let resp = theme::ram_slider(
+                            ui,
+                            &mut slider_val,
+                            RAM_SLIDER_MIN_MB,
+                            RAM_SLIDER_MAX_MB,
+                            RAM_SLIDER_STEP_MB,
+                            240.0,
                         );
                         if resp.changed() {
                             save_inst_ram = Some(Some(slider_val));
                         }
-                        if slider_val >= 1024 {
-                            ui.label(
-                                RichText::new(format!("({:.1} GB)", slider_val as f64 / 1024.0))
-                                    .size(11.5)
-                                    .color(theme::TEXT_MUTED),
-                            );
-                        }
+                        let fmt = if slider_val >= 1024 {
+                            format!("{slider_val} MB ({:.1} GB)", slider_val as f64 / 1024.0)
+                        } else {
+                            format!("{slider_val} MB")
+                        };
+                        ui.label(
+                            RichText::new(fmt)
+                                .size(11.5)
+                                .color(theme::ACCENT_CYAN),
+                        );
                     } else {
                         ui.label(
                             RichText::new(format!("Using global default ({global_effective} MB)"))
@@ -1825,10 +1884,6 @@ impl LeptonApp {
                             format!("Installed Mods ({})", self.installed_mods.len()),
                         ),
                         (ModsSubTab::Browse, "Browse Modrinth".to_string()),
-                        (
-                            ModsSubTab::Shaders,
-                            format!("Shaders ({})", self.installed_shaders.len()),
-                        ),
                     ];
                     for (tab, label) in tabs {
                         let is_active = self.mods_tab == tab;
@@ -1856,7 +1911,7 @@ impl LeptonApp {
                         .fill(fill)
                         .stroke(border)
                         .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
-                        .min_size(egui::vec2(138.0, 32.0));
+                        .min_size(egui::vec2(148.0, 32.0));
                         if ui.add(btn).clicked() {
                             self.mods_tab = tab;
                             match tab {
@@ -1873,20 +1928,6 @@ impl LeptonApp {
                                         self.run_mod_search(ctx.clone());
                                     }
                                 }
-                                ModsSubTab::Shaders => {
-                                    self.reload_installed_mods();
-                                    let key = format!(
-                                        "{}:{}:{}",
-                                        active.id,
-                                        active.minecraft_version,
-                                        self.shader_search_query
-                                    );
-                                    if self.shader_search_loaded_for.as_deref()
-                                        != Some(key.as_str())
-                                    {
-                                        self.run_shader_search(ctx.clone());
-                                    }
-                                }
                             }
                         }
                     }
@@ -1900,8 +1941,145 @@ impl LeptonApp {
         match self.mods_tab {
             ModsSubTab::Installed => self.render_installed_mods_tab(ui, ctx, &active),
             ModsSubTab::Browse => self.render_mod_browser_tab(ui, ctx, &active),
-            ModsSubTab::Shaders => self.render_shaders_tab(ui, ctx, &active),
         }
+    }
+
+    fn render_shaders_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(active) = self.active_instance().cloned() else {
+            ui.label("Create an instance first.");
+            return;
+        };
+
+        // Top header with instance selector
+        ui.horizontal(|ui| {
+            ui.heading(
+                RichText::new("Shaders")
+                    .size(22.0)
+                    .strong()
+                    .color(theme::TEXT_BRIGHT),
+            );
+            ui.add_space(12.0);
+            let mut switch_to = None;
+            egui::ComboBox::from_id_salt("shaders_instance_picker")
+                .selected_text(format!("{} ({})", active.name, active.minecraft_version))
+                .show_ui(ui, |ui| {
+                    for inst in &self.instances {
+                        if ui
+                            .selectable_label(
+                                inst.id == active.id,
+                                format!(
+                                    "{} ({} · {})",
+                                    inst.name,
+                                    inst.minecraft_version,
+                                    inst.loader.display_name()
+                                ),
+                            )
+                            .clicked()
+                        {
+                            switch_to = Some(inst.id.clone());
+                        }
+                    }
+                });
+            if let Some(id) = switch_to {
+                self.select_instance(id);
+            }
+
+            let (bg, border, fg) = theme::loader_badge_colors(active.loader);
+            theme::pill_frame(bg, border).show(ui, |ui| {
+                ui.label(RichText::new(active.loader.display_name()).size(11.5).color(fg));
+            });
+        });
+
+        // Allow Shaders toggle card (default OFF per instance)
+        let mut allow_shaders = active.allow_shaders;
+        let mut toggled = false;
+        theme::card_frame()
+            .inner_margin(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new("Allow Shaders")
+                                .size(13.5)
+                                .strong()
+                                .color(theme::TEXT_BRIGHT),
+                        );
+                        ui.label(
+                            RichText::new("Optional — installs Iris Shaders automatically on modern Fabric when you add a shaderpack.")
+                                .size(11.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::toggle_switch(ui, &mut allow_shaders, theme::ACCENT_CYAN)
+                            .changed()
+                        {
+                            toggled = true;
+                        }
+                    });
+                });
+            });
+
+        if toggled {
+            if let Some(slot) = self.instances.iter_mut().find(|i| i.id == active.id) {
+                slot.allow_shaders = allow_shaders;
+                let _ = save_instance(&self.paths, slot);
+            }
+            if allow_shaders {
+                self.reload_installed_mods();
+                let key = format!(
+                    "{}:{}:{}",
+                    active.id, active.minecraft_version, self.shader_search_query
+                );
+                if self.shader_search_loaded_for.as_deref() != Some(key.as_str()) {
+                    self.run_shader_search(ctx.clone());
+                }
+            }
+        }
+
+        if let Some((ref notice, color)) = self.mod_notice {
+            ui.label(RichText::new(notice).size(12.0).color(color));
+        }
+
+        if !allow_shaders {
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Shaders are disabled for this instance.")
+                        .size(13.5)
+                        .strong()
+                        .color(theme::TEXT_BRIGHT),
+                );
+                ui.label(
+                    RichText::new(
+                        "Keeping shaders off keeps lightweight instances lean and fast. Toggle \"Allow Shaders\" ON above to browse and install Modrinth shaderpacks.",
+                    )
+                    .size(12.0)
+                    .color(theme::TEXT_MUTED),
+                );
+            });
+            return;
+        }
+
+        let key = format!(
+            "{}:{}:{}",
+            active.id, active.minecraft_version, self.shader_search_query
+        );
+        if self.shader_search_loaded_for.is_none() && !self.shader_search_loading {
+            self.run_shader_search(ctx.clone());
+        } else if self.shader_search_dirty {
+            if let Some(last) = self.shader_search_last_input {
+                if last.elapsed() >= Duration::from_millis(SEARCH_DEBOUNCE_MS) {
+                    self.shader_search_dirty = false;
+                    self.run_shader_search(ctx.clone());
+                }
+            }
+        }
+        let _ = key;
+
+        self.render_shaders_tab(ui, ctx, &active);
     }
 
     fn render_shaders_tab(
@@ -2054,8 +2232,14 @@ impl LeptonApp {
                 ),
                 (ui.available_width() - 102.0).max(180.0),
             );
+            if resp.changed() {
+                self.shader_search_dirty = true;
+                self.shader_search_last_input = Some(Instant::now());
+                ctx.request_repaint_after(Duration::from_millis(SEARCH_DEBOUNCE_MS + 20));
+            }
             let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if theme::secondary_button(ui, "Search").clicked() || submit {
+                self.shader_search_dirty = false;
                 self.run_shader_search(ctx.clone());
             }
         });
@@ -2445,11 +2629,29 @@ impl LeptonApp {
                 resp.request_focus();
                 self.focus_mod_search = false;
             }
+            if resp.changed() {
+                self.mod_search_dirty = true;
+                self.mod_search_last_input = Some(Instant::now());
+                ctx.request_repaint_after(Duration::from_millis(SEARCH_DEBOUNCE_MS + 20));
+            }
             let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if theme::secondary_button(ui, "Search").clicked() || submit {
+                self.mod_search_dirty = false;
                 self.run_mod_search(ctx.clone());
             }
         });
+
+        // Auto-fetch popular mods on first open & fire debounced search after typing pauses.
+        if self.mod_search_loaded_for.is_none() && !self.mod_search_loading {
+            self.run_mod_search(ctx.clone());
+        } else if self.mod_search_dirty {
+            if let Some(last) = self.mod_search_last_input {
+                if last.elapsed() >= Duration::from_millis(SEARCH_DEBOUNCE_MS) {
+                    self.mod_search_dirty = false;
+                    self.run_mod_search(ctx.clone());
+                }
+            }
+        }
 
         if self.mod_search_loading {
             theme::card_frame().show(ui, |ui| {
@@ -2499,16 +2701,13 @@ impl LeptonApp {
             return;
         }
 
-        let installed_lower: Vec<String> = self
-            .installed_mods
-            .iter()
-            .map(|m| m.file_name.to_ascii_lowercase())
-            .collect();
-
         let hits = self.mod_search_results.clone();
         for hit in &hits {
-            let slug_lower = hit.slug.to_ascii_lowercase();
-            let already_installed = installed_lower.iter().any(|f| f.contains(&slug_lower));
+            let matching_file = self
+                .installed_mods
+                .iter()
+                .find(|m| filename_matches_slug(&m.file_name, &hit.slug))
+                .map(|m| m.file_name.clone());
             let is_installing = self.installing_slugs.contains(&hit.slug);
 
             // Kick off lazy background icon fetch for visible search hits with an icon_url.
@@ -2587,15 +2786,14 @@ impl LeptonApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if is_installing {
                                 ui.spinner();
-                            } else if already_installed {
-                                ui.add_enabled(
-                                    false,
-                                    egui::Button::new(
-                                        RichText::new("✓ Installed").color(theme::OK_GREEN),
-                                    )
-                                    .fill(Color32::from_rgb(20, 44, 36))
-                                    .min_size(egui::vec2(96.0, 32.0)),
-                                );
+                            } else if let Some(ref installed_file) = matching_file {
+                                if theme::uninstall_button(ui, "Uninstall", 96.0).clicked() {
+                                    self.confirm_uninstall_mod = Some(UninstallModTarget {
+                                        display_name: hit.title.clone(),
+                                        file_name: installed_file.clone(),
+                                        game_dir: PathBuf::from(&active.game_dir),
+                                    });
+                                }
                             } else {
                                 let btn = egui::Button::new(
                                     RichText::new("Install")
@@ -2622,9 +2820,15 @@ impl LeptonApp {
                 .color(theme::TEXT_BRIGHT),
         );
 
-        // Auth & Microsoft Device Code panel
+        // Auth & Microsoft Device Code panel (full width)
         theme::card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Account & Authentication").size(14.0).strong());
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Account & Authentication")
+                    .size(14.0)
+                    .strong()
+                    .color(theme::TEXT_BRIGHT),
+            );
             if let Some(ref dc) = self.device_code_prompt {
                 ui.horizontal(|ui| {
                     ui.label("Enter code in browser:");
@@ -2660,8 +2864,9 @@ impl LeptonApp {
             }
         });
 
-        // Global RAM Slider (1536 MB default, no hard 1024 MB cap)
+        // Global RAM Slider (1536 MB default, no hard 1024 MB cap) — full width
         theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             let (_, rec_max) = recommended_heap_mb(self.system_mem.total_mb);
             let mut global_mb = self.config.global_ram_mb.unwrap_or(rec_max);
             let has_shaders = !self.installed_shaders.is_empty();
@@ -2693,10 +2898,14 @@ impl LeptonApp {
             );
 
             ui.horizontal(|ui| {
-                let slider_resp = ui.add(
-                    egui::Slider::new(&mut global_mb, RAM_SLIDER_MIN_MB..=RAM_SLIDER_MAX_MB)
-                        .step_by(RAM_SLIDER_STEP_MB as f64)
-                        .custom_formatter(|v, _| format!("{:.0} MB", v)),
+                let slider_w = (ui.available_width() - 170.0).max(180.0);
+                let slider_resp = theme::ram_slider(
+                    ui,
+                    &mut global_mb,
+                    RAM_SLIDER_MIN_MB,
+                    RAM_SLIDER_MAX_MB,
+                    RAM_SLIDER_STEP_MB,
+                    slider_w,
                 );
                 if slider_resp.changed() {
                     self.config.global_ram_mb = Some(global_mb);
@@ -2709,7 +2918,8 @@ impl LeptonApp {
                 };
                 ui.label(
                     RichText::new(gb_label)
-                        .size(12.0)
+                        .size(12.5)
+                        .strong()
                         .color(theme::ACCENT_CYAN),
                 );
             });
@@ -2723,9 +2933,15 @@ impl LeptonApp {
             }
         });
 
-        // Runtime & cache summary
+        // Runtime & cache summary (full width)
         theme::card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Runtime & Global Cache").size(14.0).strong());
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Runtime & Global Cache")
+                    .size(14.0)
+                    .strong()
+                    .color(theme::TEXT_BRIGHT),
+            );
             let (rec_min, rec_max) = recommended_heap_mb(self.system_mem.total_mb);
             let java_label = self
                 .detected_java_major
@@ -2785,8 +3001,9 @@ impl LeptonApp {
             }
         });
 
-        // Guardrailed Danger Zone
+        // Guardrailed Danger Zone (full width)
         theme::danger_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
             egui::CollapsingHeader::new(
                 RichText::new("Danger Zone — JVM & RAM Overrides")
                     .size(13.5)
@@ -2928,6 +3145,76 @@ impl LeptonApp {
             });
         });
     }
+    fn render_uninstall_mod_modal(&mut self, ctx: &egui::Context) {
+        let Some((display_name, file_name, game_dir)) = self
+            .confirm_uninstall_mod
+            .as_ref()
+            .map(|t| (t.display_name.clone(), t.file_name.clone(), t.game_dir.clone()))
+        else {
+            return;
+        };
+
+        let mut keep_open = true;
+        let mut cancel = false;
+        let mut confirm = false;
+
+        egui::Window::new(
+            RichText::new("Uninstall Mod?")
+                .size(15.0)
+                .strong()
+                .color(theme::TEXT_BRIGHT),
+        )
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(false)
+        .frame(theme::modal_frame())
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_size(egui::vec2(400.0, 150.0))
+        .show(ctx, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!(
+                    "Are you sure you want to uninstall {display_name} from this instance?"
+                ))
+                .size(13.0)
+                .color(theme::TEXT_INPUT),
+            );
+            ui.label(
+                RichText::new(&file_name)
+                    .size(11.0)
+                    .monospace()
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if theme::secondary_button(ui, "Cancel").clicked() {
+                    cancel = true;
+                }
+                if theme::destructive_button(ui, "Uninstall", 104.0).clicked() {
+                    confirm = true;
+                }
+            });
+        });
+
+        if confirm {
+            match delete_installed_mod(&game_dir, &file_name) {
+                Ok(()) => {
+                    self.mod_notice = Some((
+                        format!("Uninstalled {display_name}"),
+                        theme::TEXT_MUTED,
+                    ));
+                    self.status_line = format!("Uninstalled {display_name}");
+                    self.reload_installed_mods();
+                }
+                Err(e) => {
+                    self.mod_notice = Some((e.to_string(), theme::ERR_RED));
+                }
+            }
+            self.confirm_uninstall_mod = None;
+        } else if cancel || !keep_open {
+            self.confirm_uninstall_mod = None;
+        }
+    }
 }
 
 impl eframe::App for LeptonApp {
@@ -2935,6 +3222,7 @@ impl eframe::App for LeptonApp {
         self.drain_events(ctx);
         self.render_sidebar(ctx);
         self.render_new_instance_modal(ctx);
+        self.render_uninstall_mod_modal(ctx);
 
         // Subtle status bar along the bottom of the main workspace
         egui::TopBottomPanel::bottom("main_status_bar")
@@ -2970,6 +3258,7 @@ impl eframe::App for LeptonApp {
                 egui::ScrollArea::vertical().show(ui, |ui| match self.active_page {
                     ActivePage::Instances => self.render_instances_page(ui, ctx),
                     ActivePage::Mods => self.render_mods_page(ui, ctx),
+                    ActivePage::Shaders => self.render_shaders_page(ui, ctx),
                     ActivePage::Settings => self.render_settings_page(ui, ctx),
                 });
             });

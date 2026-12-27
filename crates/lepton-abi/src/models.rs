@@ -219,6 +219,9 @@ pub struct InstanceConfig {
     /// Optional per-instance max heap override in MB (`-Xmx`), overriding the global RAM slider.
     #[serde(default)]
     pub max_heap_mb_override: Option<u64>,
+    /// Whether optional shaderpacks are enabled for this instance (default `false`).
+    #[serde(default)]
+    pub allow_shaders: bool,
 }
 
 /// Host memory snapshot used for safe heap tuning and Danger Zone validation.

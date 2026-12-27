@@ -498,8 +498,15 @@ impl ModrinthClient {
         };
 
         if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let snippet = body.trim();
             out.status = ModStatus::Error;
-            out.message = Some(format!("Modrinth returned HTTP {}", resp.status()));
+            out.message = Some(if snippet.is_empty() {
+                format!("Modrinth returned HTTP {status} for {slug_or_id} (MC {mc_version})")
+            } else {
+                format!("Modrinth HTTP {status} for {slug_or_id}: {snippet}")
+            });
             return (out, Vec::new());
         }
 
@@ -514,7 +521,9 @@ impl ModrinthClient {
 
         let Some(latest) = versions.into_iter().next() else {
             out.status = ModStatus::Incompatible;
-            out.message = Some(format!("No Fabric build found for MC {mc_version}"));
+            out.message = Some(format!(
+                "Modrinth returned 0 compatible Fabric builds for '{slug_or_id}' on MC {mc_version}"
+            ));
             return (out, Vec::new());
         };
 
@@ -972,6 +981,22 @@ pub fn toggle_mod_enabled(game_dir: &Path, file_name: &str) -> Result<InstalledM
     })
 }
 
+/// Returns `true` when an installed JAR filename corresponds to a Modrinth slug
+/// (ignoring `-` and `_` differences so `ferrite-core` matches `ferritecore-7.1.1-fabric.jar`).
+pub fn filename_matches_slug(file_name: &str, slug: &str) -> bool {
+    let norm_file: String = file_name
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let norm_slug: String = slug
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    !norm_slug.is_empty() && norm_file.contains(&norm_slug)
+}
+
 /// Removes a mod JAR (or `.jar.disabled`) from `<game_dir>/mods`.
 pub fn delete_installed_mod(game_dir: &Path, file_name: &str) -> Result<()> {
     let target = game_dir.join("mods").join(file_name);
@@ -1342,5 +1367,8 @@ mod tests {
             parse_mod_display_info("ferritecore-7.1.1-fabric.jar"),
             ("FerriteCore".to_string(), Some("7.1.1".to_string()))
         );
+        assert!(filename_matches_slug("ferritecore-7.1.1-fabric.jar", "ferrite-core"));
+        assert!(filename_matches_slug("entityculling-fabric-1.12.3-mc1.21.4.jar", "entityculling"));
+        assert!(filename_matches_slug("fabric-api-0.115.0+1.21.4.jar", "fabric-api"));
     }
 }

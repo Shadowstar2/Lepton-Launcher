@@ -129,6 +129,7 @@ pub fn default_instance(paths: &LeptonPaths, mc_version: &str) -> InstanceConfig
         last_played: None,
         total_playtime: 0,
         max_heap_mb_override: None,
+        allow_shaders: false,
     }
 }
 
@@ -172,6 +173,7 @@ pub fn create_instance(
         last_played: None,
         total_playtime: 0,
         max_heap_mb_override: None,
+        allow_shaders: false,
     };
     save_instance(paths, &inst)?;
     Ok(inst)
