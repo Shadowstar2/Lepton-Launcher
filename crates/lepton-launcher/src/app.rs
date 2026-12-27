@@ -432,6 +432,7 @@ impl LeptonApp {
         let client = ModrinthClient::new(self.http.clone());
         let paths = self.paths.clone();
         let game_dir = PathBuf::from(&inst.game_dir);
+        let known_ids: HashSet<String> = HashSet::new();
         let slug = hit.slug.clone();
         let title = hit.title.clone();
         let mc_version = inst.minecraft_version.clone();
@@ -439,14 +440,26 @@ impl LeptonApp {
 
         self.rt.spawn(async move {
             match client
-                .install_project(&paths, &game_dir, &slug, &title, &mc_version)
+                .install_project_with_deps(&paths, &game_dir, &slug, &title, &mc_version, &known_ids)
                 .await
             {
-                Ok(resolved) => {
-                    let msg = format!(
-                        "Installed {title} ({})",
-                        resolved.version_number.unwrap_or_else(|| "latest".into())
-                    );
+                Ok(outcome) => {
+                    let msg = if outcome.installed_dependencies.is_empty() {
+                        format!(
+                            "Installed {title} ({})",
+                            outcome
+                                .primary
+                                .version_number
+                                .unwrap_or_else(|| "latest".into())
+                        )
+                    } else {
+                        let dep_names: Vec<String> = outcome
+                            .installed_dependencies
+                            .iter()
+                            .map(|d| d.purpose.clone())
+                            .collect();
+                        format!("Installed {title} (+ {})", dep_names.join(", "))
+                    };
                     let _ = tx.send(WorkerEvent::ModInstalled { slug, message: msg });
                 }
                 Err(e) => {
@@ -475,7 +488,7 @@ impl LeptonApp {
         self.rt.spawn(async move {
             let game_dir = PathBuf::from(&inst.game_dir);
             let mods = client
-                .sync_curated_stack(&paths, &game_dir, &inst.minecraft_version)
+                .sync_curated_stack_for(&paths, &game_dir, &inst.minecraft_version, inst.loader)
                 .await;
             let count = mods
                 .iter()

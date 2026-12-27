@@ -21,8 +21,10 @@ pub const DAEMON_MEMORY_BUDGET_MB: u64 = 5;
 /// Default Minecraft version selected for new Fabric instances.
 pub const DEFAULT_MC_VERSION: &str = "1.21.4";
 
-/// Curated Fabric optimization mod slugs resolved from Modrinth.
+/// Curated Fabric optimization mod slugs resolved from Modrinth (7 mods incl. `fabric-api`).
+/// For Legacy Fabric (`< 1.14`), `fabric-api` is replaced with `legacy-fabric-api`.
 pub const CURATED_OPTIMIZATION_MOD_SLUGS: &[(&str, &str)] = &[
+    ("fabric-api", "Core Fabric API hooks & mod compatibility"),
     ("sodium", "Rendering pipeline optimization"),
     ("lithium", "Game logic, physics & tick optimization"),
     ("ferrite-core", "Memory usage reduction"),
@@ -30,6 +32,9 @@ pub const CURATED_OPTIMIZATION_MOD_SLUGS: &[(&str, &str)] = &[
     ("immediatelyfast", "UI & immediate-mode rendering optimization"),
     ("entityculling", "Hidden entity rendering culling"),
 ];
+
+/// Modrinth slug for the Legacy Fabric API (`< 1.14`, e.g., `1.8.9`).
+pub const LEGACY_FABRIC_API_SLUG: &str = "legacy-fabric-api";
 
 /// Resolves the active Microsoft OAuth client ID from `LEPTON_MSA_CLIENT_ID`
 /// or falls back to `DEFAULT_MSA_CLIENT_ID`.

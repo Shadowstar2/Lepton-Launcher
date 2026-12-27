@@ -1,12 +1,12 @@
 use lepton_abi::{
     InstalledModEntry, LeptonError, ModLoader, ModSearchHit, ModStatus, ResolvedMod, Result,
-    CURATED_OPTIMIZATION_MOD_SLUGS,
+    CURATED_OPTIMIZATION_MOD_SLUGS, LEGACY_FABRIC_API_SLUG,
 };
 use reqwest::Client;
 use serde::Deserialize;
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha512;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
@@ -26,6 +26,68 @@ struct ModrinthVersion {
     project_id: String,
     version_number: String,
     files: Vec<ModrinthFile>,
+    #[serde(default)]
+    dependencies: Vec<ModrinthDependency>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ModrinthDependency {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    dependency_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModrinthProjectSummary {
+    slug: String,
+    title: String,
+}
+
+/// Result of installing a primary mod together with any missing required dependencies.
+#[derive(Debug, Clone)]
+pub struct InstallOutcome {
+    pub primary: ResolvedMod,
+    pub installed_dependencies: Vec<ResolvedMod>,
+}
+
+/// Returns the curated optimization stack tailored to the target loader:
+/// - `Fabric`: 7 mods including `fabric-api`.
+/// - `LegacyFabric`: swaps `fabric-api` for `legacy-fabric-api`.
+/// - `Vanilla`: empty list.
+pub fn curated_stack_for_loader(loader: ModLoader) -> Vec<(&'static str, &'static str)> {
+    match loader {
+        ModLoader::Vanilla => Vec::new(),
+        ModLoader::Fabric => CURATED_OPTIMIZATION_MOD_SLUGS.to_vec(),
+        ModLoader::LegacyFabric => CURATED_OPTIMIZATION_MOD_SLUGS
+            .iter()
+            .map(|(slug, purpose)| {
+                if *slug == "fabric-api" {
+                    (LEGACY_FABRIC_API_SLUG, "Core Legacy Fabric API hooks & compatibility")
+                } else {
+                    (*slug, *purpose)
+                }
+            })
+            .collect(),
+    }
+}
+
+/// Pure helper selecting missing required dependency project IDs while guarding against cycles.
+pub fn collect_missing_required_deps(
+    dep_project_ids: &[String],
+    already_installed: &HashSet<String>,
+    visited: &mut HashSet<String>,
+) -> Vec<String> {
+    let mut to_install = Vec::new();
+    for id in dep_project_ids {
+        if already_installed.contains(id) {
+            continue;
+        }
+        if visited.insert(id.clone()) {
+            to_install.push(id.clone());
+        }
+    }
+    to_install
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,11 +195,23 @@ impl ModrinthClient {
         purpose: &str,
         mc_version: &str,
     ) -> ResolvedMod {
-        let mut out = ResolvedMod::pending(slug, purpose);
+        self.resolve_mod_with_deps(slug, purpose, mc_version)
+            .await
+            .0
+    }
+
+    /// Resolves the latest compatible Fabric release along with required dependency `project_id`s.
+    pub async fn resolve_mod_with_deps(
+        &self,
+        slug_or_id: &str,
+        purpose: &str,
+        mc_version: &str,
+    ) -> (ResolvedMod, Vec<String>) {
+        let mut out = ResolvedMod::pending(slug_or_id, purpose);
         let loaders = serde_json::to_string(&["fabric"]).unwrap_or_else(|_| "[\"fabric\"]".into());
         let game_versions =
             serde_json::to_string(&[mc_version]).unwrap_or_else(|_| format!("[\"{mc_version}\"]"));
-        let url = format!("{MODRINTH_API_BASE}/project/{slug}/version");
+        let url = format!("{MODRINTH_API_BASE}/project/{slug_or_id}/version");
 
         let resp = match self
             .http
@@ -153,14 +227,14 @@ impl ModrinthClient {
             Err(e) => {
                 out.status = ModStatus::Error;
                 out.message = Some(format!("Network error: {e}"));
-                return out;
+                return (out, Vec::new());
             }
         };
 
         if !resp.status().is_success() {
             out.status = ModStatus::Error;
             out.message = Some(format!("Modrinth returned HTTP {}", resp.status()));
-            return out;
+            return (out, Vec::new());
         }
 
         let versions: Vec<ModrinthVersion> = match resp.json().await {
@@ -168,15 +242,23 @@ impl ModrinthClient {
             Err(e) => {
                 out.status = ModStatus::Error;
                 out.message = Some(format!("Failed to parse Modrinth response: {e}"));
-                return out;
+                return (out, Vec::new());
             }
         };
 
         let Some(latest) = versions.into_iter().next() else {
             out.status = ModStatus::Incompatible;
             out.message = Some(format!("No Fabric build found for MC {mc_version}"));
-            return out;
+            return (out, Vec::new());
         };
+
+        let required_deps: Vec<String> = latest
+            .dependencies
+            .into_iter()
+            .filter(|d| d.dependency_type.eq_ignore_ascii_case("required"))
+            .filter_map(|d| d.project_id)
+            .filter(|id| !id.trim().is_empty())
+            .collect();
 
         let Some(file) = latest
             .files
@@ -186,7 +268,7 @@ impl ModrinthClient {
         else {
             out.status = ModStatus::Error;
             out.message = Some("Modrinth version entry had no downloadable files".to_string());
-            return out;
+            return (out, Vec::new());
         };
 
         out.status = ModStatus::Resolved;
@@ -199,11 +281,23 @@ impl ModrinthClient {
         out.sha512 = file.hashes.get("sha512").map(|s| s.to_ascii_lowercase());
         out.size_bytes = Some(file.size);
         out.message = Some("Pinned SHA checksums ready".to_string());
-        out
+        (out, required_deps)
+    }
+
+    async fn fetch_project_identity(&self, project_id: &str) -> (String, String) {
+        let url = format!("{MODRINTH_API_BASE}/project/{project_id}");
+        if let Ok(resp) = self.http.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(meta) = resp.json::<ModrinthProjectSummary>().await {
+                    return (meta.slug, meta.title);
+                }
+            }
+        }
+        (project_id.to_string(), project_id.to_string())
     }
 
     /// Resolves and installs a single project from Modrinth into `game_dir/mods` using the
-    /// SHA-addressed global hard-link cache.
+    /// SHA-addressed global hard-link cache, including missing required dependencies.
     pub async fn install_project(
         &self,
         paths: &LeptonPaths,
@@ -212,26 +306,118 @@ impl ModrinthClient {
         purpose: &str,
         mc_version: &str,
     ) -> Result<ResolvedMod> {
-        let mut entry = self.resolve_mod(slug_or_id, purpose, mc_version).await;
-        if entry.status != ModStatus::Resolved {
+        let known = HashSet::new();
+        Ok(self
+            .install_project_with_deps(paths, game_dir, slug_or_id, purpose, mc_version, &known)
+            .await?
+            .primary)
+    }
+
+    /// Installs a project and recursively (iteratively with cycle protection) installs any
+    /// missing `required` Modrinth dependencies from the global hard-link cache.
+    pub async fn install_project_with_deps(
+        &self,
+        paths: &LeptonPaths,
+        game_dir: &Path,
+        slug_or_id: &str,
+        purpose: &str,
+        mc_version: &str,
+        known_installed_ids: &HashSet<String>,
+    ) -> Result<InstallOutcome> {
+        let (mut primary, initial_deps) = self
+            .resolve_mod_with_deps(slug_or_id, purpose, mc_version)
+            .await;
+        if primary.status != ModStatus::Resolved {
             return Err(LeptonError::Modrinth(
-                entry
+                primary
                     .message
                     .unwrap_or_else(|| format!("No compatible release found for {slug_or_id}")),
             ));
         }
-        self.download_and_verify_mod(paths, game_dir, &mut entry)
+
+        self.download_and_verify_mod(paths, game_dir, &mut primary)
             .await?;
-        Ok(entry)
+
+        let mut visited: HashSet<String> = HashSet::new();
+        if let Some(ref pid) = primary.project_id {
+            visited.insert(pid.clone());
+        }
+        visited.insert(primary.slug.clone());
+
+        let existing_files: Vec<String> = list_installed_mods(game_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.file_name.to_ascii_lowercase())
+            .collect();
+
+        let mut queue: VecDeque<String> =
+            collect_missing_required_deps(&initial_deps, known_installed_ids, &mut visited)
+                .into_iter()
+                .collect();
+        let mut installed_dependencies = Vec::new();
+
+        while let Some(dep_id) = queue.pop_front() {
+            let (dep_slug, dep_title) = self.fetch_project_identity(&dep_id).await;
+            let dep_slug_low = dep_slug.to_ascii_lowercase();
+            if existing_files.iter().any(|f| f.contains(&dep_slug_low)) {
+                visited.insert(dep_slug);
+                continue;
+            }
+            if !visited.insert(dep_slug.clone()) && dep_slug != dep_id {
+                continue;
+            }
+
+            let (mut dep_entry, nested_deps) = self
+                .resolve_mod_with_deps(&dep_slug, &dep_title, mc_version)
+                .await;
+            if dep_entry.status == ModStatus::Resolved {
+                if self
+                    .download_and_verify_mod(paths, game_dir, &mut dep_entry)
+                    .await
+                    .is_ok()
+                {
+                    if let Some(ref pid) = dep_entry.project_id {
+                        visited.insert(pid.clone());
+                    }
+                    installed_dependencies.push(dep_entry);
+                    for next_id in
+                        collect_missing_required_deps(&nested_deps, known_installed_ids, &mut visited)
+                    {
+                        queue.push_back(next_id);
+                    }
+                }
+            }
+        }
+
+        Ok(InstallOutcome {
+            primary,
+            installed_dependencies,
+        })
     }
 
-    /// Resolves all 6 curated optimization mods for the given Minecraft version.
+    /// Resolves the curated optimization stack for `mc_version`, routing `fabric-api` vs `legacy-fabric-api`.
     pub async fn resolve_curated_stack(&self, mc_version: &str) -> Vec<ResolvedMod> {
-        let mut results = Vec::with_capacity(CURATED_OPTIMIZATION_MOD_SLUGS.len());
-        for (slug, purpose) in CURATED_OPTIMIZATION_MOD_SLUGS {
-            results.push(self.resolve_mod(slug, purpose, mc_version).await);
+        let loader = ModLoader::recommended_for_mc_version(mc_version);
+        self.resolve_curated_stack_for(mc_version, loader)
+            .await
+            .0
+    }
+
+    /// Resolves the curated optimization stack for an explicit loader along with required dep IDs.
+    pub async fn resolve_curated_stack_for(
+        &self,
+        mc_version: &str,
+        loader: ModLoader,
+    ) -> (Vec<ResolvedMod>, Vec<String>) {
+        let stack = curated_stack_for_loader(loader);
+        let mut results = Vec::with_capacity(stack.len());
+        let mut required_dep_ids = Vec::new();
+        for (slug, purpose) in stack {
+            let (entry, deps) = self.resolve_mod_with_deps(slug, purpose, mc_version).await;
+            results.push(entry);
+            required_dep_ids.extend(deps);
         }
-        results
+        (results, required_dep_ids)
     }
 
     /// Downloads (or loads from global SHA cache), verifies SHA-1 & SHA-512 hashes,
@@ -353,22 +539,82 @@ impl ModrinthClient {
         Ok(())
     }
 
-    /// Resolves and downloads the entire curated optimization stack into `game_dir/mods`.
+    /// Resolves and downloads the entire curated optimization stack into `game_dir/mods`,
+    /// auto-detecting `fabric-api` vs `legacy-fabric-api` from `mc_version`.
     pub async fn sync_curated_stack(
         &self,
         paths: &LeptonPaths,
         game_dir: &Path,
         mc_version: &str,
     ) -> Vec<ResolvedMod> {
-        let mut mods = self.resolve_curated_stack(mc_version).await;
+        let loader = ModLoader::recommended_for_mc_version(mc_version);
+        self.sync_curated_stack_for(paths, game_dir, mc_version, loader)
+            .await
+    }
+
+    /// Resolves, verifies, and hard-link installs the curated optimization stack for `loader`
+    /// plus any missing required dependencies declared in Modrinth version metadata.
+    pub async fn sync_curated_stack_for(
+        &self,
+        paths: &LeptonPaths,
+        game_dir: &Path,
+        mc_version: &str,
+        loader: ModLoader,
+    ) -> Vec<ResolvedMod> {
+        let (mut mods, pending_deps) = self.resolve_curated_stack_for(mc_version, loader).await;
+        let mut installed_ids: HashSet<String> = HashSet::new();
+
         for m in &mut mods {
             if m.status == ModStatus::Resolved {
-                if let Err(err) = self.download_and_verify_mod(paths, game_dir, m).await {
-                    m.status = ModStatus::Error;
-                    m.message = Some(err.to_string());
+                match self.download_and_verify_mod(paths, game_dir, m).await {
+                    Ok(()) => {
+                        if let Some(ref pid) = m.project_id {
+                            installed_ids.insert(pid.clone());
+                        }
+                        installed_ids.insert(m.slug.clone());
+                    }
+                    Err(err) => {
+                        m.status = ModStatus::Error;
+                        m.message = Some(err.to_string());
+                    }
                 }
             }
         }
+
+        // Resolve & install any additional required dependencies not already in the stack.
+        let mut visited = installed_ids.clone();
+        let mut queue: VecDeque<String> =
+            collect_missing_required_deps(&pending_deps, &installed_ids, &mut visited)
+                .into_iter()
+                .collect();
+
+        while let Some(dep_id) = queue.pop_front() {
+            let (dep_slug, dep_title) = self.fetch_project_identity(&dep_id).await;
+            if installed_ids.contains(&dep_slug) {
+                continue;
+            }
+            visited.insert(dep_slug.clone());
+            let (mut dep_entry, nested) = self
+                .resolve_mod_with_deps(&dep_slug, &dep_title, mc_version)
+                .await;
+            if dep_entry.status == ModStatus::Resolved
+                && self
+                    .download_and_verify_mod(paths, game_dir, &mut dep_entry)
+                    .await
+                    .is_ok()
+            {
+                if let Some(ref pid) = dep_entry.project_id {
+                    installed_ids.insert(pid.clone());
+                    visited.insert(pid.clone());
+                }
+                installed_ids.insert(dep_entry.slug.clone());
+                mods.push(dep_entry);
+                for next in collect_missing_required_deps(&nested, &installed_ids, &mut visited) {
+                    queue.push_back(next);
+                }
+            }
+        }
+
         mods
     }
 }
@@ -594,12 +840,16 @@ mod tests {
     }
 
     #[test]
-    fn curated_stack_contains_all_six_required_mods() {
-        let slugs: Vec<&str> = CURATED_OPTIMIZATION_MOD_SLUGS
-            .iter()
-            .map(|(s, _)| *s)
+    fn curated_stack_includes_fabric_api_for_modern_and_legacy_for_1_8_9() {
+        let modern_loader = ModLoader::recommended_for_mc_version("1.21.11");
+        assert_eq!(modern_loader, ModLoader::Fabric);
+        let modern_slugs: Vec<&str> = curated_stack_for_loader(modern_loader)
+            .into_iter()
+            .map(|(s, _)| s)
             .collect();
+        assert_eq!(modern_slugs.len(), 7);
         for required in [
+            "fabric-api",
             "sodium",
             "lithium",
             "ferrite-core",
@@ -607,8 +857,50 @@ mod tests {
             "immediatelyfast",
             "entityculling",
         ] {
-            assert!(slugs.contains(&required), "missing curated mod {required}");
+            assert!(
+                modern_slugs.contains(&required),
+                "missing curated mod {required} in modern Fabric stack"
+            );
         }
+
+        let legacy_loader = ModLoader::recommended_for_mc_version("1.8.9");
+        assert_eq!(legacy_loader, ModLoader::LegacyFabric);
+        let legacy_slugs: Vec<&str> = curated_stack_for_loader(legacy_loader)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect();
+        assert!(legacy_slugs.contains(&"legacy-fabric-api"));
+        assert!(!legacy_slugs.contains(&"fabric-api"));
+    }
+
+    #[test]
+    fn required_dependency_resolution_is_cycle_safe() {
+        let installed: HashSet<String> = ["already-have".to_string()].into_iter().collect();
+        let mut visited: HashSet<String> = ["mod-a".to_string()].into_iter().collect();
+
+        // mod-a depends on mod-b and already-have
+        let step1 = collect_missing_required_deps(
+            &["mod-b".to_string(), "already-have".to_string(), "mod-b".to_string()],
+            &installed,
+            &mut visited,
+        );
+        assert_eq!(step1, vec!["mod-b".to_string()]);
+
+        // mod-b depends back on mod-a (cycle!) and mod-c
+        let step2 = collect_missing_required_deps(
+            &["mod-a".to_string(), "mod-c".to_string()],
+            &installed,
+            &mut visited,
+        );
+        assert_eq!(step2, vec!["mod-c".to_string()]);
+
+        // mod-c depends on mod-a and mod-b (both already visited) -> terminates cleanly
+        let step3 = collect_missing_required_deps(
+            &["mod-a".to_string(), "mod-b".to_string()],
+            &installed,
+            &mut visited,
+        );
+        assert!(step3.is_empty());
     }
 
     #[test]

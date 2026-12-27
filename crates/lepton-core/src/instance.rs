@@ -1,7 +1,6 @@
 use lepton_abi::{
     AccountSession, AuthMode, DangerZoneConfig, InstanceConfig, LaunchSpec, LauncherConfig,
-    LeptonError, ModLoader, ResolvedMod, Result, CURATED_OPTIMIZATION_MOD_SLUGS,
-    DEFAULT_MC_VERSION,
+    LeptonError, ModLoader, ResolvedMod, Result, DEFAULT_MC_VERSION,
 };
 use reqwest::Client;
 use std::collections::HashMap;
@@ -14,7 +13,7 @@ use crate::jvm::{
     assemble_launch_arguments, build_jvm_settings, detect_system_memory, probe_java_version,
     resolve_java_executable, LAUNCHER_BRAND,
 };
-use crate::modrinth::ModrinthClient;
+use crate::modrinth::{curated_stack_for_loader, ModrinthClient};
 use crate::mojang::{
     current_mojang_os_arch, current_mojang_os_name, extract_natives,
     resolve_vanilla_library_entries, MojangClient,
@@ -113,14 +112,10 @@ pub fn default_instance(paths: &LeptonPaths, mc_version: &str) -> InstanceConfig
         ModLoader::Fabric => "fabric",
     });
     let game_dir = paths.instance_dir(&id).join(".minecraft");
-    let mods = if loader == ModLoader::Vanilla {
-        Vec::new()
-    } else {
-        CURATED_OPTIMIZATION_MOD_SLUGS
-            .iter()
-            .map(|(slug, purpose)| ResolvedMod::pending(*slug, *purpose))
-            .collect()
-    };
+    let mods = curated_stack_for_loader(loader)
+        .into_iter()
+        .map(|(slug, purpose)| ResolvedMod::pending(slug, purpose))
+        .collect();
 
     InstanceConfig {
         id,
@@ -156,9 +151,9 @@ pub fn create_instance(
 
     let game_dir = paths.instance_dir(&id).join(".minecraft");
     let mods = if include_optimization_stack && loader != ModLoader::Vanilla {
-        CURATED_OPTIMIZATION_MOD_SLUGS
-            .iter()
-            .map(|(slug, purpose)| ResolvedMod::pending(*slug, *purpose))
+        curated_stack_for_loader(loader)
+            .into_iter()
+            .map(|(slug, purpose)| ResolvedMod::pending(slug, purpose))
             .collect()
     } else {
         Vec::new()
@@ -380,7 +375,7 @@ where
         stage_cb(BootStage::SyncingMods);
         let game_dir = Path::new(&instance.game_dir);
         let synced_mods = modrinth
-            .sync_curated_stack(paths, game_dir, &instance.minecraft_version)
+            .sync_curated_stack_for(paths, game_dir, &instance.minecraft_version, instance.loader)
             .await;
         instance.mods = synced_mods;
         save_instance(paths, instance)?;
