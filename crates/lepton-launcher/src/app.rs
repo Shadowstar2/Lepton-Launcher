@@ -3242,9 +3242,16 @@ impl LeptonApp {
                 .map(|m| format!("by {}", m.authors.join(", ")));
             let icon_tex = cached.and_then(|m| m.icon.clone());
 
+            const ROW_HEIGHT: f32 = 44.0;
             theme::mod_row_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let row_w = ui.available_width();
+                ui.set_width(row_w);
+                ui.set_height(ROW_HEIGHT);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(row_w, ROW_HEIGHT),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                    ui.set_height(ROW_HEIGHT);
                     // Render right-side controls first so Uninstall is never clipped at narrow widths.
                     if theme::uninstall_button(ui, "Uninstall", 78.0)
                         .on_hover_text(&entry.file_name)
@@ -3270,9 +3277,22 @@ impl LeptonApp {
                             theme::WARN_AMBER,
                         )
                     };
-                    theme::pill_frame(status_bg, status_border).show(ui, |ui| {
-                        ui.label(RichText::new(status_txt).size(10.5).color(status_col));
-                    });
+                    let (badge_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(64.0, 24.0), egui::Sense::hover());
+                    ui.painter().rect(
+                        badge_rect,
+                        egui::CornerRadius::same(theme::RADIUS_CONTROL),
+                        status_bg,
+                        egui::Stroke::new(1.0_f32, status_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        badge_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        status_txt,
+                        egui::FontId::proportional(10.5),
+                        status_col,
+                    );
 
                     ui.add_space(6.0);
 
@@ -3287,7 +3307,7 @@ impl LeptonApp {
                     // Remaining space holds toggle, 32×32 icon, name/version, and authors.
                     let left_w = ui.available_width().max(80.0);
                     ui.allocate_ui_with_layout(
-                        egui::vec2(left_w, 36.0),
+                        egui::vec2(left_w, ROW_HEIGHT),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             let mut enabled = entry.enabled;
@@ -3334,27 +3354,33 @@ impl LeptonApp {
                             ui.add_space(6.0);
 
                             let text_max_w = ui.available_width().max(60.0);
+                            let text_h = if authors_line.is_some() { 36.0 } else { 20.0 };
                             ui.allocate_ui_with_layout(
-                                egui::vec2(text_max_w, 34.0),
+                                egui::vec2(text_max_w, text_h),
                                 egui::Layout::top_down(egui::Align::LEFT),
                                 |ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.set_max_width(text_max_w);
+                                    ui.set_max_height(text_h);
+                                    ui.spacing_mut().item_spacing.y = 2.0;
                                     ui.horizontal(|ui| {
                                         let name_color = if entry.enabled {
                                             theme::TEXT_BRIGHT
                                         } else {
                                             theme::TEXT_DIM
                                         };
-                                        let ver_reserve = if version.is_some() { 96.0 } else { 8.0 };
+                                        let ver_reserve = if version.is_some() { 112.0 } else { 8.0 };
                                         let max_chars =
                                             ((text_max_w - ver_reserve).max(48.0) / 7.2) as usize;
                                         let short_name =
                                             truncate_label(&display_name, max_chars.max(10));
-                                        ui.label(
-                                            RichText::new(short_name)
-                                                .size(13.0)
-                                                .strong()
-                                                .color(name_color),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(short_name)
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(name_color),
+                                            )
+                                            .truncate(),
                                         )
                                         .on_hover_text(format!(
                                             "{display_name}\n{}",
@@ -3368,12 +3394,16 @@ impl LeptonApp {
                                                 theme::BORDER_SUBTLE,
                                             )
                                             .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(short_ver)
-                                                        .size(10.5)
-                                                        .monospace()
-                                                        .color(theme::TEXT_MUTED),
-                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(short_ver)
+                                                            .size(10.5)
+                                                            .monospace()
+                                                            .color(theme::TEXT_MUTED),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(ver);
                                             });
                                         }
                                     });
@@ -3381,13 +3411,16 @@ impl LeptonApp {
                                     if let Some(ref by) = authors_line {
                                         let max_author_chars =
                                             (text_max_w.max(60.0) / 6.2) as usize;
-                                        ui.label(
-                                            RichText::new(truncate_label(
-                                                by,
-                                                max_author_chars.max(14),
-                                            ))
-                                            .size(11.0)
-                                            .color(theme::TEXT_DIM),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(truncate_label(
+                                                    by,
+                                                    max_author_chars.max(14),
+                                                ))
+                                                .size(11.0)
+                                                .color(theme::TEXT_DIM),
+                                            )
+                                            .truncate(),
                                         )
                                         .on_hover_text(by);
                                     }
@@ -3395,7 +3428,8 @@ impl LeptonApp {
                             );
                         },
                     );
-                });
+                },
+                );
             });
         }
 
