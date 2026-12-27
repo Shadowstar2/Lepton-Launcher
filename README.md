@@ -17,17 +17,16 @@ Repository: <https://github.com/Shadowstar2/Lepton-Launcher.git>
 | --- | --- |
 | `crates/lepton-abi` | Shared types, configuration defaults, error enums, version manifests, and Java FFM companion bridge definitions. |
 | `crates/lepton-ipc` | Lightweight newline-delimited JSON IPC protocol between `lepton-launcher` and `lepton-daemon`. |
-| `crates/lepton-core` | Microsoft OAuth 2.0 (Device Code + PKCE helpers) → Xbox Live → XSTS → Minecraft Services auth chain, offline/dev session generator, Mojang/Fabric resolvers, Modrinth curated mod stack installer with SHA-1/SHA-512 verification & global cache, and JVM argument builder with validation. |
+| `crates/lepton-core` | Microsoft OAuth 2.0 (Device Code + PKCE helpers) → Xbox Live → XSTS → Minecraft Services auth chain, Mojang/Fabric resolvers, Modrinth curated mod stack installer with SHA-1/SHA-512 verification & global cache, and JVM argument builder with validation. |
 | `crates/lepton-daemon` | Minimal headless PID & crash watcher process (no async runtime, no HTTP stack, no GUI). |
-| `crates/lepton-launcher` | Dark-mode `egui`/`eframe` desktop launcher UI with Home/Play, Settings + guardrailed Danger Zone, and bottom-corner Developer Mode toggle. |
+| `crates/lepton-launcher` | Dark-mode `egui`/`eframe` desktop launcher UI with Instances, Mods, Shaders, Resource Packs, Skins, and Settings + guardrailed Danger Zone. |
 
 ## Authentication
 
 - **Public Client ID (Azure Entra ID):** `1ddd72bd-4e17-44cc-b5e2-c7e4a56c70e6` (no client secret).
 - Override at runtime via the `LEPTON_MSA_CLIENT_ID` environment variable.
 - Redirect URI: `http://localhost`.
-- While Mojang AppID allowlist approval is pending (`HTTP 403` from `login_with_xbox`), the launcher surfaces a clear non-crashing notice.
-- Use the subtle **Developer Mode** toggle in the bottom-right corner to generate a local offline session (custom username + deterministic UUID v3) for testing launches.
+- Authenticates players through the official Microsoft OAuth 2.0 → Xbox Live → XSTS → Minecraft Services flow (credentials are stored using OS-level encrypted storage).
 
 ## Curated Modrinth Optimization Stack
 
