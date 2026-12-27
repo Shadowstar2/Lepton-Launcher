@@ -13,6 +13,7 @@ use crate::jvm::{
     assemble_launch_arguments, build_jvm_settings_with_overrides, detect_system_memory,
     probe_java_version, resolve_java_executable, LAUNCHER_BRAND,
 };
+use crate::lepton_ui::{append_fabric_add_mods, ensure_lepton_ui_jar, should_inject_lepton_ui};
 use crate::modrinth::{curated_stack_for_loader, ModrinthClient};
 use crate::mojang::{
     current_mojang_os_arch, current_mojang_os_name, extract_natives,
@@ -444,7 +445,7 @@ where
         paths.libraries_dir.display().to_string(),
     );
 
-    let (jvm_args, game_args) = assemble_launch_arguments(
+    let (mut jvm_args, game_args) = assemble_launch_arguments(
         &jvm.args,
         vanilla_version.arguments.as_ref(),
         loader_profile.as_ref().and_then(|p| p.arguments.as_ref()),
@@ -453,6 +454,12 @@ where
         os_arch,
         &vars,
     );
+
+    // Permanently inject built-in `lepton-ui.jar` outside `<instance>/mods/` via -Dfabric.addMods.
+    if should_inject_lepton_ui(instance.loader, &instance.minecraft_version) {
+        let ui_jar = ensure_lepton_ui_jar(paths)?;
+        append_fabric_add_mods(&mut jvm_args, &ui_jar);
+    }
 
     touch_last_played(paths, instance)?;
     stage_cb(BootStage::LaunchingDaemon);
@@ -528,6 +535,13 @@ pub fn build_launch_spec(
         },
     ];
 
+    let mut jvm_args = jvm.args;
+    if should_inject_lepton_ui(instance.loader, &instance.minecraft_version) {
+        if let Ok(ui_jar) = ensure_lepton_ui_jar(paths) {
+            append_fabric_add_mods(&mut jvm_args, &ui_jar);
+        }
+    }
+
     Ok(LaunchSpec {
         instance_id: instance.id.clone(),
         instance_name: instance.name.clone(),
@@ -536,7 +550,7 @@ pub fn build_launch_spec(
         game_dir: instance.game_dir.clone(),
         logs_dir: paths.logs_dir.display().to_string(),
         java_executable: jvm.java_executable,
-        jvm_args: jvm.args,
+        jvm_args,
         main_class,
         game_args,
         player_name: session.username.clone(),

@@ -14,6 +14,7 @@ pub struct LeptonPaths {
     pub assets_dir: PathBuf,
     pub versions_dir: PathBuf,
     pub instances_dir: PathBuf,
+    pub runtime_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub config_file: PathBuf,
     pub token_file: PathBuf,
@@ -44,6 +45,7 @@ impl LeptonPaths {
         let assets_dir = mc_cache_dir.join("assets");
         let versions_dir = mc_cache_dir.join("versions");
         let instances_dir = data_dir.join("instances");
+        let runtime_dir = data_dir.join("runtime");
         let logs_dir = data_dir.join("logs");
         let config_file = config_dir.join("config.json");
         #[cfg(windows)]
@@ -60,6 +62,7 @@ impl LeptonPaths {
             assets_dir,
             versions_dir,
             instances_dir,
+            runtime_dir,
             logs_dir,
             config_file,
             token_file,
@@ -77,6 +80,7 @@ impl LeptonPaths {
             &self.assets_dir,
             &self.versions_dir,
             &self.instances_dir,
+            &self.runtime_dir,
             &self.logs_dir,
         ] {
             fs::create_dir_all(dir)?;
@@ -141,6 +145,12 @@ impl LeptonPaths {
         let lower = hash.to_ascii_lowercase();
         let prefix = lower.get(0..2).unwrap_or("00");
         self.assets_dir.join("objects").join(prefix).join(&lower)
+    }
+
+    /// Returns the launcher-managed path for the built-in `lepton-ui.jar` runtime mod
+    /// (intentionally stored outside `<instance>/mods/` so it cannot be removed or toggled off).
+    pub fn lepton_ui_jar_path(&self) -> PathBuf {
+        self.runtime_dir.join("lepton-ui.jar")
     }
 
     /// Returns the root folder for a named instance ID.

@@ -1,6 +1,8 @@
 # Build artifacts
 /target
 **/*.rs.bk
+mods/lepton-ui/.gradle/
+mods/lepton-ui/build/
 
 # IDE / OS
 .vscode/

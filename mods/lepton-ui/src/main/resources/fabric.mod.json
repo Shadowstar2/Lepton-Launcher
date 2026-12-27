@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "lepton-ui",
+  "version": "${version}",
+  "name": "Lepton UI",
+  "description": "Built-in minimal dark-mode title screen for Lepton Launcher.",
+  "authors": [
+    "Lepton Launcher"
+  ],
+  "environment": "client",
+  "icon": "assets/lepton-ui/icon.png",
+  "mixins": [
+    "lepton-ui.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": ">=1.21",
+    "java": ">=21"
+  }
+}
