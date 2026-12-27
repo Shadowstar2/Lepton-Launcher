@@ -19,7 +19,8 @@ use lepton_core::jvm::{
     resolve_java_executable, validate_danger_zone,
 };
 use lepton_core::modrinth::{
-    delete_installed_mod, list_installed_mods, toggle_mod_enabled, ModrinthClient,
+    delete_installed_mod, list_installed_mods, parse_mod_display_info, toggle_mod_enabled,
+    ModrinthClient,
 };
 use lepton_core::mojang::MojangClient;
 use lepton_core::paths::LeptonPaths;
@@ -130,6 +131,7 @@ pub struct LeptonApp {
     mod_search_loading: bool,
     mod_search_error: Option<String>,
     mod_search_loaded_for: Option<String>,
+    focus_mod_search: bool,
     installing_slugs: HashSet<String>,
     mod_notice: Option<(String, Color32)>,
 
@@ -228,6 +230,7 @@ impl LeptonApp {
             mod_search_loading: false,
             mod_search_error: None,
             mod_search_loaded_for: None,
+            focus_mod_search: false,
             installing_slugs: HashSet::new(),
             mod_notice: None,
             tx,
@@ -712,135 +715,144 @@ impl LeptonApp {
                     }
                 }
 
-                // Push account badge & Developer Mode pill to bottom of sidebar
+                // Push single unified Account / Developer Mode card cleanly inside bottom margin.
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    // Developer Mode toggle pill
+                    ui.add_space(2.0);
                     let dev_on = self.config.developer_mode;
-                    let dev_bg = if dev_on {
-                        Color32::from_rgb(42, 30, 64)
+                    let card_bg = if dev_on {
+                        Color32::from_rgb(32, 24, 48)
                     } else {
                         theme::BG_CARD
                     };
-                    let dev_border = if dev_on {
+                    let card_border = if dev_on {
                         theme::ACCENT_VIOLET
                     } else {
                         theme::BORDER_SUBTLE
                     };
+
                     egui::Frame::new()
-                        .fill(dev_bg)
-                        .stroke(egui::Stroke::new(1.0_f32, dev_border))
-                        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
-                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .fill(card_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, card_border))
+                        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
+                        .inner_margin(egui::Margin::symmetric(10, 9))
                         .show(ui, |ui| {
-                            if dev_on {
-                                let name = self.config.developer_username.trim();
-                                if !name.is_empty() {
-                                    let uuid = offline_uuid(name).to_string();
-                                    ui.label(
-                                        RichText::new(format!("UUID {}", &uuid[..13]))
-                                            .size(10.0)
-                                            .monospace()
-                                            .color(theme::TEXT_DIM),
-                                    );
-                                }
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.config.developer_username)
-                                        .hint_text("Username")
-                                        .desired_width(ui.available_width())
-                                        .char_limit(16),
-                                );
-                                if resp.changed() {
-                                    self.refresh_developer_session();
-                                }
-                            }
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 6.0;
+
+                            // Top row inside card: compact mode label + sleek pill toggle switch.
                             ui.horizontal(|ui| {
-                                let mut toggle = self.config.developer_mode;
-                                let label = if toggle {
-                                    RichText::new("Developer Mode: ON")
+                                let label_text = if dev_on {
+                                    RichText::new("Developer Mode")
                                         .size(11.5)
+                                        .strong()
                                         .color(Color32::from_rgb(196, 181, 253))
                                 } else {
                                     RichText::new("Developer Mode")
                                         .size(11.5)
                                         .color(theme::TEXT_MUTED)
                                 };
-                                if ui.checkbox(&mut toggle, label).changed() {
-                                    self.config.developer_mode = toggle;
+                                ui.label(label_text);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let mut toggle = self.config.developer_mode;
+                                        if theme::toggle_switch(
+                                            ui,
+                                            &mut toggle,
+                                            theme::ACCENT_VIOLET,
+                                        )
+                                        .changed()
+                                        {
+                                            self.config.developer_mode = toggle;
+                                            self.refresh_developer_session();
+                                        }
+                                    },
+                                );
+                            });
+
+                            if dev_on {
+                                // Single unified offline dev identity (no duplicate account box).
+                                let resp = theme::styled_text_edit(
+                                    ui,
+                                    &mut self.config.developer_username,
+                                    "Username",
+                                    ui.available_width(),
+                                );
+                                if resp.changed() {
+                                    let clamped: String = self
+                                        .config
+                                        .developer_username
+                                        .chars()
+                                        .take(16)
+                                        .collect();
+                                    self.config.developer_username = clamped;
                                     self.refresh_developer_session();
                                 }
-                            });
-                        });
-
-                    ui.add_space(6.0);
-
-                    // Account badge card
-                    egui::Frame::new()
-                        .fill(theme::BG_CARD)
-                        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
-                        .inner_margin(egui::Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let mut sign_out = false;
-                            match &self.session {
-                                Some(s) => {
-                                    let (tag, dot_col) = match s.mode {
-                                        AuthMode::Microsoft => ("Microsoft", theme::OK_GREEN),
-                                        AuthMode::DeveloperOffline => {
-                                            ("Offline Dev", theme::ACCENT_VIOLET)
-                                        }
-                                    };
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("●").size(10.0).color(dot_col));
-                                        ui.label(RichText::new(&s.username).size(12.5).strong());
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(tag)
-                                                .size(10.5)
-                                                .color(theme::TEXT_DIM),
-                                        );
-                                        if s.mode == AuthMode::Microsoft {
+                                let name = self.config.developer_username.trim();
+                                if !name.is_empty() {
+                                    let full_uuid = offline_uuid(name).to_string();
+                                    ui.label(
+                                        RichText::new(full_uuid)
+                                            .size(8.4)
+                                            .monospace()
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                }
+                            } else {
+                                // Microsoft account state inside the same unified footer card.
+                                let mut sign_out = false;
+                                match &self.session {
+                                    Some(s) if s.mode == AuthMode::Microsoft => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("●")
+                                                    .size(9.5)
+                                                    .color(theme::OK_GREEN),
+                                            );
+                                            ui.label(
+                                                RichText::new(&s.username).size(12.0).strong(),
+                                            );
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    if ui.small_button("Sign out").clicked() {
+                                                    if theme::secondary_button(ui, "Sign out")
+                                                        .clicked()
+                                                    {
                                                         sign_out = true;
                                                     }
                                                 },
                                             );
-                                        }
-                                    });
-                                }
-                                None => {
-                                    ui.label(
-                                        RichText::new("Not signed in")
-                                            .size(12.0)
-                                            .color(theme::TEXT_MUTED),
-                                    );
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Sign in with Microsoft")
-                                                    .size(11.5)
-                                                    .color(Color32::from_rgb(10, 14, 20)),
+                                        });
+                                    }
+                                    _ => {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Sign in with Microsoft")
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(Color32::from_rgb(10, 14, 20)),
+                                                )
+                                                .fill(theme::ACCENT_CYAN)
+                                                .corner_radius(egui::CornerRadius::same(
+                                                    theme::RADIUS_CONTROL,
+                                                ))
+                                                .min_size(egui::vec2(ui.available_width(), 28.0)),
                                             )
-                                            .fill(theme::ACCENT_CYAN)
-                                            .min_size(egui::vec2(ui.available_width(), 28.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.start_microsoft_login(ctx.clone());
+                                            .clicked()
+                                        {
+                                            self.start_microsoft_login(ctx.clone());
+                                        }
                                     }
                                 }
-                            }
-                            if sign_out {
-                                let _ = self.token_store.clear();
-                                self.session = None;
+                                if sign_out {
+                                    let _ = self.token_store.clear();
+                                    self.session = None;
+                                }
                             }
                         });
 
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
 
                     // Compact heap target indicator
                     let (_, rec_max) = recommended_heap_mb(self.system_mem.total_mb);
@@ -858,9 +870,11 @@ impl LeptonApp {
                         theme::WARN_AMBER
                     };
                     ui.label(
-                        RichText::new(format!("Heap {active_max} MB · < {TOTAL_MEMORY_BUDGET_MB} MB goal"))
-                            .size(10.5)
-                            .color(col),
+                        RichText::new(format!(
+                            "Heap {active_max} MB · < {TOTAL_MEMORY_BUDGET_MB} MB goal"
+                        ))
+                        .size(10.5)
+                        .color(col),
                     );
                 });
             });
@@ -1364,32 +1378,67 @@ impl LeptonApp {
             });
         });
 
-        // Sub-tabs
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(
-                    self.mods_tab == ModsSubTab::Installed,
-                    format!("Installed Mods ({})", self.installed_mods.len()),
-                )
-                .clicked()
-            {
-                self.mods_tab = ModsSubTab::Installed;
-                self.reload_installed_mods();
-            }
-            if ui
-                .selectable_label(self.mods_tab == ModsSubTab::Browse, "Browse Modrinth")
-                .clicked()
-            {
-                self.mods_tab = ModsSubTab::Browse;
-                let key = format!(
-                    "{}:{}:{}",
-                    active.id, active.minecraft_version, self.mod_search_query
-                );
-                if self.mod_search_loaded_for.as_deref() != Some(key.as_str()) {
-                    self.run_mod_search(ctx.clone());
-                }
-            }
-        });
+        // High-contrast segmented tab bar
+        egui::Frame::new()
+            .fill(theme::BG_INPUT)
+            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let tabs = [
+                        (
+                            ModsSubTab::Installed,
+                            format!("Installed Mods ({})", self.installed_mods.len()),
+                        ),
+                        (ModsSubTab::Browse, "Browse Modrinth".to_string()),
+                    ];
+                    for (tab, label) in tabs {
+                        let is_active = self.mods_tab == tab;
+                        let fill = if is_active {
+                            theme::BG_HOVER
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let border = if is_active {
+                            egui::Stroke::new(1.0_f32, theme::ACCENT_CYAN)
+                        } else {
+                            egui::Stroke::NONE
+                        };
+                        let text_col = if is_active {
+                            theme::TEXT_BRIGHT
+                        } else {
+                            theme::TEXT_MUTED
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .size(13.0)
+                                .strong()
+                                .color(text_col),
+                        )
+                        .fill(fill)
+                        .stroke(border)
+                        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                        .min_size(egui::vec2(148.0, 32.0));
+                        if ui.add(btn).clicked() {
+                            self.mods_tab = tab;
+                            if tab == ModsSubTab::Installed {
+                                self.reload_installed_mods();
+                            } else {
+                                self.focus_mod_search = true;
+                                let key = format!(
+                                    "{}:{}:{}",
+                                    active.id, active.minecraft_version, self.mod_search_query
+                                );
+                                if self.mod_search_loaded_for.as_deref() != Some(key.as_str()) {
+                                    self.run_mod_search(ctx.clone());
+                                }
+                            }
+                        }
+                    }
+                });
+            });
 
         if let Some((ref notice, color)) = self.mod_notice {
             ui.label(RichText::new(notice).size(12.0).color(color));
@@ -1409,96 +1458,180 @@ impl LeptonApp {
     ) {
         let busy = self.busy_label.is_some();
         ui.horizontal(|ui| {
-            let opt_btn = egui::Button::new(
-                RichText::new("⚡ Install Optimization Stack")
+            let add_btn = egui::Button::new(
+                RichText::new("+ Add Mods")
                     .strong()
                     .color(Color32::from_rgb(10, 14, 20)),
             )
-            .fill(theme::ACCENT_CYAN);
+            .fill(theme::ACCENT_CYAN)
+            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+            .min_size(egui::vec2(112.0, 32.0));
+            if ui
+                .add_enabled(active.loader != ModLoader::Vanilla, add_btn)
+                .clicked()
+            {
+                self.mods_tab = ModsSubTab::Browse;
+                self.focus_mod_search = true;
+                let key = format!(
+                    "{}:{}:{}",
+                    active.id, active.minecraft_version, self.mod_search_query
+                );
+                if self.mod_search_loaded_for.as_deref() != Some(key.as_str()) {
+                    self.run_mod_search(ctx.clone());
+                }
+            }
+
+            let opt_btn = egui::Button::new(
+                RichText::new("Install Optimization Stack")
+                    .size(12.5)
+                    .color(theme::TEXT_BRIGHT),
+            )
+            .fill(Color32::from_rgb(30, 36, 52))
+            .stroke(egui::Stroke::new(1.0_f32, theme::ACCENT_VIOLET))
+            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+            .min_size(egui::vec2(0.0, 32.0));
             if ui
                 .add_enabled(!busy && active.loader != ModLoader::Vanilla, opt_btn)
                 .clicked()
             {
                 self.install_optimization_stack(ctx.clone());
             }
-            if ui.button("Refresh").clicked() {
+
+            if theme::secondary_button(ui, "Refresh").clicked() {
                 self.reload_installed_mods();
             }
         });
 
-        theme::card_frame().show(ui, |ui| {
-            if self.installed_mods.is_empty() {
+        ui.add_space(4.0);
+
+        if self.installed_mods.is_empty() {
+            theme::card_frame().show(ui, |ui| {
                 ui.label(
-                    RichText::new("No mod JARs installed in this instance yet. Use 'Install Optimization Stack' or switch to 'Browse Modrinth'.")
+                    RichText::new("No mod JARs installed in this instance yet. Click '+ Add Mods' to browse Modrinth or 'Install Optimization Stack'.")
                         .color(theme::TEXT_MUTED),
                 );
-                return;
-            }
+            });
+            return;
+        }
 
-            let mut toggle_name: Option<String> = None;
-            let mut delete_name: Option<String> = None;
-            let game_dir = PathBuf::from(&active.game_dir);
+        let mut toggle_name: Option<String> = None;
+        let mut delete_name: Option<String> = None;
+        let game_dir = PathBuf::from(&active.game_dir);
 
-            for entry in &self.installed_mods {
+        for entry in &self.installed_mods {
+            let (display_name, version) = parse_mod_display_info(&entry.file_name);
+            theme::mod_row_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let mut enabled = entry.enabled;
-                    if ui.checkbox(&mut enabled, "").changed() {
+                    if theme::toggle_switch(ui, &mut enabled, theme::ACCENT_CYAN)
+                        .on_hover_text(if entry.enabled {
+                            "Disable mod"
+                        } else {
+                            "Enable mod"
+                        })
+                        .changed()
+                    {
                         toggle_name = Some(entry.file_name.clone());
                     }
+
+                    ui.add_space(4.0);
+
                     let name_color = if entry.enabled {
-                        theme::TEXT_PRIMARY
+                        theme::TEXT_BRIGHT
                     } else {
                         theme::TEXT_DIM
                     };
-                    ui.label(RichText::new(&entry.file_name).monospace().size(12.0).color(name_color));
+                    ui.label(
+                        RichText::new(&display_name)
+                            .size(13.5)
+                            .strong()
+                            .color(name_color),
+                    )
+                    .on_hover_text(&entry.file_name);
+
+                    if let Some(ref ver) = version {
+                        theme::pill_frame(
+                            Color32::from_rgb(20, 24, 32),
+                            theme::BORDER_SUBTLE,
+                        )
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(ver)
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        });
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button(RichText::new("Delete").color(theme::ERR_RED))
+                        if theme::ghost_danger_button(ui, "Remove")
+                            .on_hover_text(&entry.file_name)
                             .clicked()
                         {
                             delete_name = Some(entry.file_name.clone());
                         }
-                        let kb = entry.size_bytes / 1024;
+
+                        ui.add_space(4.0);
+
+                        let (status_txt, status_bg, status_border, status_col) = if entry.enabled {
+                            (
+                                "Enabled",
+                                Color32::from_rgb(16, 42, 34),
+                                Color32::from_rgb(38, 120, 92),
+                                theme::OK_GREEN,
+                            )
+                        } else {
+                            (
+                                "Disabled",
+                                Color32::from_rgb(44, 35, 18),
+                                Color32::from_rgb(122, 92, 36),
+                                theme::WARN_AMBER,
+                            )
+                        };
+                        theme::pill_frame(status_bg, status_border).show(ui, |ui| {
+                            ui.label(RichText::new(status_txt).size(10.5).color(status_col));
+                        });
+
+                        ui.add_space(6.0);
+
                         ui.label(
-                            RichText::new(format!("{kb} KB"))
-                                .size(11.0)
+                            RichText::new(format_file_size(entry.size_bytes))
+                                .size(11.5)
                                 .color(theme::TEXT_DIM),
                         );
-                        let (status_txt, status_col) = if entry.enabled {
-                            ("Enabled", theme::OK_GREEN)
-                        } else {
-                            ("Disabled", theme::WARN_AMBER)
-                        };
-                        ui.label(RichText::new(status_txt).size(11.0).color(status_col));
                     });
                 });
-                ui.separator();
-            }
+            });
+        }
 
-            if let Some(name) = toggle_name {
-                match toggle_mod_enabled(&game_dir, &name) {
-                    Ok(updated) => {
-                        self.mod_notice = Some((
-                            format!("{} {}", if updated.enabled { "Enabled" } else { "Disabled" }, updated.file_name),
-                            theme::ACCENT_CYAN,
-                        ));
-                        self.reload_installed_mods();
-                    }
-                    Err(e) => {
-                        self.mod_notice = Some((e.to_string(), theme::ERR_RED));
-                    }
-                }
-            }
-            if let Some(name) = delete_name {
-                if let Err(e) = delete_installed_mod(&game_dir, &name) {
-                    self.mod_notice = Some((e.to_string(), theme::ERR_RED));
-                } else {
-                    self.mod_notice = Some((format!("Deleted {name}"), theme::TEXT_MUTED));
+        if let Some(name) = toggle_name {
+            match toggle_mod_enabled(&game_dir, &name) {
+                Ok(updated) => {
+                    self.mod_notice = Some((
+                        format!(
+                            "{} {}",
+                            if updated.enabled { "Enabled" } else { "Disabled" },
+                            updated.file_name
+                        ),
+                        theme::ACCENT_CYAN,
+                    ));
                     self.reload_installed_mods();
                 }
+                Err(e) => {
+                    self.mod_notice = Some((e.to_string(), theme::ERR_RED));
+                }
             }
-        });
+        }
+        if let Some(name) = delete_name {
+            if let Err(e) = delete_installed_mod(&game_dir, &name) {
+                self.mod_notice = Some((e.to_string(), theme::ERR_RED));
+            } else {
+                self.mod_notice = Some((format!("Removed {name}"), theme::TEXT_MUTED));
+                self.reload_installed_mods();
+            }
+        }
     }
 
     fn render_mod_browser_tab(
@@ -1518,26 +1651,71 @@ impl LeptonApp {
         }
 
         ui.horizontal(|ui| {
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.mod_search_query)
-                    .hint_text(format!("Search Modrinth mods for MC {}...", active.minecraft_version))
-                    .desired_width(ui.available_width() - 105.0),
+            let resp = theme::styled_text_edit(
+                ui,
+                &mut self.mod_search_query,
+                &format!(
+                    "Search Modrinth {} mods for MC {}...",
+                    active.loader.display_name(),
+                    active.minecraft_version
+                ),
+                (ui.available_width() - 102.0).max(180.0),
             );
+            if self.focus_mod_search {
+                resp.request_focus();
+                self.focus_mod_search = false;
+            }
             let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("Search").clicked() || submit {
+            if theme::secondary_button(ui, "Search").clicked() || submit {
                 self.run_mod_search(ctx.clone());
             }
         });
 
         if self.mod_search_loading {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Searching Modrinth...");
+            theme::card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!(
+                            "Querying Modrinth for MC {} ({})...",
+                            active.minecraft_version,
+                            active.loader.display_name()
+                        ))
+                        .color(theme::TEXT_MUTED),
+                    );
+                });
             });
             return;
         }
+        let mut retry_search = false;
         if let Some(ref err) = self.mod_search_error {
-            ui.label(RichText::new(err).color(theme::ERR_RED));
+            theme::danger_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("✖ Could not load Modrinth search results: {err}"))
+                            .size(12.0)
+                            .color(theme::ERR_RED),
+                    );
+                    if theme::secondary_button(ui, "Retry").clicked() {
+                        retry_search = true;
+                    }
+                });
+            });
+            if retry_search {
+                self.run_mod_search(ctx.clone());
+            }
+            return;
+        }
+        if self.mod_search_results.is_empty() {
+            theme::card_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "No matching Fabric mods found on Modrinth for MC {}.",
+                        active.minecraft_version
+                    ))
+                    .color(theme::TEXT_MUTED),
+                );
+            });
             return;
         }
 
@@ -1947,5 +2125,13 @@ fn format_downloads(count: u64) -> String {
         format!("{:.1}K", count as f64 / 1_000.0)
     } else {
         count.to_string()
+    }
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", (bytes / 1024).max(1))
     }
 }

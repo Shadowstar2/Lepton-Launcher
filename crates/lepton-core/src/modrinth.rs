@@ -79,6 +79,12 @@ impl ModrinthClient {
         let facets_json = serde_json::to_string(&facets)?;
         let limit_str = limit.clamp(1, 50).to_string();
 
+        let index = if query.trim().is_empty() {
+            "downloads"
+        } else {
+            "relevance"
+        };
+
         let resp = self
             .http
             .get(format!("{MODRINTH_API_BASE}/search"))
@@ -86,7 +92,7 @@ impl ModrinthClient {
                 ("query", query.trim()),
                 ("facets", facets_json.as_str()),
                 ("limit", limit_str.as_str()),
-                ("index", "relevance"),
+                ("index", index),
             ])
             .send()
             .await
@@ -463,6 +469,83 @@ pub fn delete_installed_mod(game_dir: &Path, file_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Parses a mod JAR filename into a clean display name and optional version string.
+///
+/// Examples:
+/// - `entityculling-fabric-1.12.3-mc1.21.4.jar` -> `("Entity Culling", Some("1.12.3"))`
+/// - `sodium-fabric-0.8.15+mc1.21.4.jar` -> `("Sodium", Some("0.8.15"))`
+/// - `ferritecore-7.1.1-fabric.jar` -> `("FerriteCore", Some("7.1.1"))`
+pub fn parse_mod_display_info(file_name: &str) -> (String, Option<String>) {
+    let stem = file_name
+        .strip_suffix(".jar.disabled")
+        .or_else(|| file_name.strip_suffix(".jar"))
+        .unwrap_or(file_name);
+
+    let known_names = [
+        ("entityculling", "Entity Culling"),
+        ("ferritecore", "FerriteCore"),
+        ("ferrite-core", "FerriteCore"),
+        ("immediatelyfast", "ImmediatelyFast"),
+        ("modernfix", "ModernFix"),
+        ("sodium", "Sodium"),
+        ("lithium", "Lithium"),
+        ("fabric-api", "Fabric API"),
+        ("modmenu", "Mod Menu"),
+        ("iris", "Iris Shaders"),
+        ("indium", "Indium"),
+        ("phosphor", "Phosphor"),
+        ("starlight", "Starlight"),
+    ];
+
+    let lower = stem.to_ascii_lowercase();
+    let tokens: Vec<&str> = stem.split(['-', '_']).filter(|t| !t.is_empty()).collect();
+
+    // Extract first clean version-like token (stripping trailing `+mc...`).
+    let version = tokens.iter().find_map(|tok| {
+        let cleaned = tok.strip_prefix('v').unwrap_or(tok);
+        let base = cleaned.split('+').next().unwrap_or(cleaned);
+        let starts_digit = base.chars().next().is_some_and(|c| c.is_ascii_digit());
+        if starts_digit && base.contains('.') {
+            Some(base.to_string())
+        } else {
+            None
+        }
+    });
+
+    for (prefix, pretty) in known_names {
+        if lower.starts_with(prefix) {
+            return (pretty.to_string(), version);
+        }
+    }
+
+    let mut name_parts = Vec::new();
+    for tok in tokens {
+        let t_low = tok.to_ascii_lowercase();
+        if matches!(
+            t_low.as_str(),
+            "fabric" | "legacyfabric" | "forge" | "neoforge" | "quilt" | "mc"
+        ) || t_low.starts_with("mc1.")
+        {
+            break;
+        }
+        let cleaned = tok.strip_prefix('v').unwrap_or(tok);
+        if cleaned.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            break;
+        }
+        let mut chars = tok.chars();
+        if let Some(first) = chars.next() {
+            name_parts.push(format!("{}{}", first.to_ascii_uppercase(), chars.as_str()));
+        }
+    }
+
+    let display = if name_parts.is_empty() {
+        stem.to_string()
+    } else {
+        name_parts.join(" ")
+    };
+    (display, version)
+}
+
 /// Verifies SHA-1 and/or SHA-512 checksums against pinned Modrinth metadata.
 pub fn verify_hashes(
     bytes: &[u8],
@@ -563,5 +646,25 @@ mod tests {
         assert!(list_installed_mods(&game_dir).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_clean_mod_display_names_and_versions() {
+        assert_eq!(
+            parse_mod_display_info("entityculling-fabric-1.12.3-mc1.21.4.jar"),
+            ("Entity Culling".to_string(), Some("1.12.3".to_string()))
+        );
+        assert_eq!(
+            parse_mod_display_info("sodium-fabric-0.8.15+mc1.21.4.jar.disabled"),
+            ("Sodium".to_string(), Some("0.8.15".to_string()))
+        );
+        assert_eq!(
+            parse_mod_display_info("lithium-fabric-0.21.4+mc1.21.4.jar"),
+            ("Lithium".to_string(), Some("0.21.4".to_string()))
+        );
+        assert_eq!(
+            parse_mod_display_info("ferritecore-7.1.1-fabric.jar"),
+            ("FerriteCore".to_string(), Some("7.1.1".to_string()))
+        );
     }
 }
