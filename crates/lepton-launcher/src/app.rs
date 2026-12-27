@@ -3924,18 +3924,6 @@ impl LeptonApp {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let add_btn = egui::Button::new(
-                    RichText::new("+ Add Skin")
-                        .size(12.5)
-                        .strong()
-                        .color(Color32::from_rgb(10, 14, 20)),
-                )
-                .fill(theme::ACCENT_CYAN)
-                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
-                .min_size(egui::vec2(106.0, 30.0));
-                if ui.add(add_btn).clicked() {
-                    self.pick_skin_file(ctx.clone());
-                }
                 if self.skin_busy {
                     ui.spinner();
                 } else {
@@ -4069,17 +4057,12 @@ impl LeptonApp {
                             .strong()
                             .color(theme::TEXT_BRIGHT),
                     );
-                    let uname = self
-                        .session
-                        .as_ref()
-                        .map(|s| s.username.as_str())
-                        .unwrap_or("Not signed in");
                     let mode_text = if self.config.developer_mode {
-                        format!("{uname} · Offline Account")
+                        "Offline Account"
                     } else if is_msa {
-                        format!("{uname} · Microsoft Account")
+                        "Microsoft Account"
                     } else {
-                        "Signed out".to_string()
+                        "Signed out"
                     };
                     ui.label(RichText::new(mode_text).size(11.5).color(theme::TEXT_MUTED));
 
@@ -4171,12 +4154,41 @@ impl LeptonApp {
 
         // Saved Skins library grid (below active card)
         ui.add_space(10.0);
-        ui.label(
-            RichText::new(format!("Saved Skins ({})", self.saved_skins.len()))
-                .size(14.5)
-                .strong()
-                .color(theme::TEXT_BRIGHT),
-        );
+        let add_skin_button = |ui: &mut egui::Ui, min_size: egui::Vec2| {
+            ui.add(
+                egui::Button::new(
+                    RichText::new("+ Add Skin")
+                        .size(12.5)
+                        .strong()
+                        .color(Color32::from_rgb(0x0B, 0x0D, 0x12)),
+                )
+                .fill(theme::ACCENT_CYAN)
+                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                .min_size(min_size),
+            )
+        };
+
+        if self.saved_skins.is_empty() {
+            ui.label(
+                RichText::new(format!("Saved Skins ({})", self.saved_skins.len()))
+                    .size(14.5)
+                    .strong()
+                    .color(theme::TEXT_BRIGHT),
+            );
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Saved Skins ({})", self.saved_skins.len()))
+                        .size(14.5)
+                        .strong()
+                        .color(theme::TEXT_BRIGHT),
+                );
+                ui.add_space(8.0);
+                if add_skin_button(ui, egui::vec2(106.0, 28.0)).clicked() {
+                    self.pick_skin_file(ctx.clone());
+                }
+            });
+        }
 
         let mut select_id: Option<String> = None;
         let mut remove_target: Option<(String, String)> = None;
@@ -4184,17 +4196,25 @@ impl LeptonApp {
         if self.saved_skins.is_empty() {
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new("No saved skins yet.")
-                        .size(13.0)
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new("Click + Add Skin in the top right to import a 64×64 or 64×32 Minecraft skin (.png).")
-                        .size(12.0)
-                        .color(theme::TEXT_MUTED),
-                );
+                ui.vertical_centered(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("No saved skins yet.")
+                            .size(13.5)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("Import a 64×64 or 64×32 Minecraft skin (.png) to build your library.")
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(10.0);
+                    if add_skin_button(ui, egui::vec2(124.0, 34.0)).clicked() {
+                        self.pick_skin_file(ctx.clone());
+                    }
+                    ui.add_space(6.0);
+                });
             });
         } else {
             let avail_w = ui.available_width();
