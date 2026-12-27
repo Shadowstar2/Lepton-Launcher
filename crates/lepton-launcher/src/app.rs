@@ -4233,7 +4233,7 @@ impl LeptonApp {
                         } else {
                             egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
                         };
-                        let card_resp = egui::Frame::new()
+                        egui::Frame::new()
                             .fill(theme::BG_CARD)
                             .stroke(border)
                             .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
@@ -4329,14 +4329,7 @@ impl LeptonApp {
                                         }
                                     });
                                 });
-                            })
-                            .response;
-
-                        if card_resp.interact(egui::Sense::click()).clicked()
-                            && remove_target.is_none()
-                        {
-                            select_id = Some(entry.id.clone());
-                        }
+                            });
 
                         if (idx + 1) % cols == 0 {
                             ui.end_row();
@@ -4865,7 +4858,8 @@ impl LeptonApp {
             if confirm {
                 match remove_saved_skin(&self.paths.skins_dir(), &skin_id) {
                     Ok(()) => {
-                        self.saved_skins.retain(|s| s.id != skin_id);
+                        self.saved_skins =
+                            list_saved_skins(&self.paths.skins_dir()).unwrap_or_default();
                         self.saved_skin_previews.remove(&skin_id);
                         if self.selected_skin_id.as_deref() == Some(skin_id.as_str()) {
                             if let Some(next_id) = self.saved_skins.first().map(|s| s.id.clone()) {
@@ -4882,7 +4876,9 @@ impl LeptonApp {
                         self.status_line = format!("Removed skin '{skin_name}'");
                     }
                     Err(e) => {
-                        self.skin_status = Some((e.to_string(), theme::ERR_RED));
+                        let msg = format!("Failed to remove '{skin_name}': {e}");
+                        self.skin_status = Some((msg.clone(), theme::ERR_RED));
+                        self.status_line = msg;
                     }
                 }
                 self.confirm_remove_skin = None;

@@ -260,11 +260,15 @@ pub fn remove_saved_skin(skins_dir: &Path, id: &str) -> Result<()> {
             true
         }
     });
-    if let Some(filename) = removed_filename {
-        let path = skins_dir.join(filename);
-        if path.exists() {
-            fs::remove_file(path)?;
-        }
+    let Some(filename) = removed_filename else {
+        return Err(LeptonError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Saved skin '{id}' was not found in skins.json."),
+        )));
+    };
+    let path = skins_dir.join(filename);
+    if path.exists() {
+        fs::remove_file(path)?;
     }
     write_manifest(skins_dir, &manifest)?;
     Ok(())
