@@ -161,6 +161,10 @@ impl ModrinthClient {
     }
 
     /// Searches Modrinth projects filtered to the active instance's Minecraft version and loader.
+    ///
+    /// Includes both `project_type:mod` and `project_type:plugin` (OR-ed within the facet) so
+    /// hybrid projects like Simple Voice Chat (`9eGKb6K1`) that publish Fabric JARs are found
+    /// and installable cleanly.
     pub async fn search_mods(
         &self,
         query: &str,
@@ -169,7 +173,10 @@ impl ModrinthClient {
         limit: usize,
     ) -> Result<Vec<ModSearchHit>> {
         let mut facets: Vec<Vec<String>> = vec![
-            vec!["project_type:mod".to_string()],
+            vec![
+                "project_type:mod".to_string(),
+                "project_type:plugin".to_string(),
+            ],
             vec![format!("versions:{mc_version}")],
         ];
         if let Some(loader_tag) = loader.modrinth_loader_tag() {
@@ -929,10 +936,10 @@ impl ModrinthClient {
             .get(url)
             .send()
             .await
-            .map_err(|e| LeptonError::Http(e.to_string()))?;
+            .map_err(|e| LeptonError::Http(format!("{url}: {e}")))?;
         if !resp.status().is_success() {
             return Err(LeptonError::Modrinth(format!(
-                "Download failed ({}) for {}",
+                "Modrinth download failed (HTTP {}) for {} ({url})",
                 resp.status(),
                 mod_entry.slug
             )));
@@ -1120,20 +1127,75 @@ pub fn toggle_mod_enabled(game_dir: &Path, file_name: &str) -> Result<InstalledM
     })
 }
 
-/// Returns `true` when an installed JAR filename corresponds to a Modrinth slug
-/// (ignoring `-` and `_` differences so `ferrite-core` matches `ferritecore-7.1.1-fabric.jar`).
+/// Normalizes a slug, title, or filename for fuzzy matching (strips `-`, `_`, spaces, `.`, `+`,
+/// and folds possessive `xaeros` -> `xaero` so `Xaeros_Minimap` / `XaeroWorldMap` match cleanly).
+fn normalize_match_token(raw: &str) -> String {
+    let alnum: String = raw
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    alnum.replace("xaeros", "xaero")
+}
+
+/// Returns `true` when an installed filename corresponds to a Modrinth slug/title.
 pub fn filename_matches_slug(file_name: &str, slug: &str) -> bool {
-    let norm_file: String = file_name
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
-    let norm_slug: String = slug
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
+    let norm_file = normalize_match_token(file_name);
+    let norm_slug = normalize_match_token(slug);
     !norm_slug.is_empty() && norm_file.contains(&norm_slug)
+}
+
+/// Matches a Modrinth search hit against installed disk files:
+/// 1. Exact `project_id` match against persisted `instance.mods` manifest.
+/// 2. Exact `slug` match against persisted `instance.mods` manifest.
+/// 3. Normalized substring match against `slug` or `title` (handles underscores/hyphens/spaces
+///    and Xaero's `Xaeros_Minimap_...` / `XaerosWorldMap_...` JAR filenames).
+pub fn match_installed_file<'a>(
+    installed: &'a [InstalledModEntry],
+    tracked_mods: &[ResolvedMod],
+    project_id: &str,
+    slug: &str,
+    title: &str,
+) -> Option<&'a str> {
+    // 1. Exact Modrinth project_id match in persisted manifest.
+    if let Some(tracked) = tracked_mods
+        .iter()
+        .find(|m| m.project_id.as_deref() == Some(project_id))
+    {
+        if let Some(ref fname) = tracked.file_name {
+            let disabled = format!("{fname}.disabled");
+            if let Some(hit) = installed
+                .iter()
+                .find(|e| e.file_name.eq_ignore_ascii_case(fname) || e.file_name.eq_ignore_ascii_case(&disabled))
+            {
+                return Some(hit.file_name.as_str());
+            }
+        }
+    }
+
+    // 2. Exact slug match in persisted manifest.
+    if let Some(tracked) = tracked_mods
+        .iter()
+        .find(|m| m.slug.eq_ignore_ascii_case(slug))
+    {
+        if let Some(ref fname) = tracked.file_name {
+            let disabled = format!("{fname}.disabled");
+            if let Some(hit) = installed
+                .iter()
+                .find(|e| e.file_name.eq_ignore_ascii_case(fname) || e.file_name.eq_ignore_ascii_case(&disabled))
+            {
+                return Some(hit.file_name.as_str());
+            }
+        }
+    }
+
+    // 3. Normalized filename substring fallback against slug and title.
+    installed
+        .iter()
+        .find(|e| {
+            filename_matches_slug(&e.file_name, slug) || filename_matches_slug(&e.file_name, title)
+        })
+        .map(|e| e.file_name.as_str())
 }
 
 /// Removes a mod JAR (or `.jar.disabled`) from `<game_dir>/mods`.
@@ -1621,5 +1683,66 @@ mod tests {
         assert!(filename_matches_slug("ferritecore-7.1.1-fabric.jar", "ferrite-core"));
         assert!(filename_matches_slug("entityculling-fabric-1.12.3-mc1.21.4.jar", "entityculling"));
         assert!(filename_matches_slug("fabric-api-0.115.0+1.21.4.jar", "fabric-api"));
+    }
+
+    #[test]
+    fn matches_xaero_mods_by_project_id_and_normalized_filename() {
+        let installed = vec![
+            InstalledModEntry {
+                file_name: "Xaeros_Minimap_25.2.0_Fabric_1.21.4.jar".to_string(),
+                enabled: true,
+                size_bytes: 1234,
+                path: "mods/Xaeros_Minimap_25.2.0_Fabric_1.21.4.jar".to_string(),
+            },
+            InstalledModEntry {
+                file_name: "XaeroWorldMap_1.39.4_Fabric_1.21.4.jar.disabled".to_string(),
+                enabled: false,
+                size_bytes: 5678,
+                path: "mods/XaeroWorldMap_1.39.4_Fabric_1.21.4.jar.disabled".to_string(),
+            },
+            InstalledModEntry {
+                file_name: "custom-renamed-minimap.jar".to_string(),
+                enabled: true,
+                size_bytes: 999,
+                path: "mods/custom-renamed-minimap.jar".to_string(),
+            },
+        ];
+
+        // Normalized fallback handles underscores AND possessive xaeros->xaero.
+        assert_eq!(
+            match_installed_file(
+                &installed,
+                &[],
+                "1bokaNcj",
+                "xaeros-minimap",
+                "Xaero's Minimap",
+            ),
+            Some("Xaeros_Minimap_25.2.0_Fabric_1.21.4.jar")
+        );
+        assert_eq!(
+            match_installed_file(
+                &installed,
+                &[],
+                "NcUtCpym",
+                "xaeros-world-map",
+                "Xaero's World Map",
+            ),
+            Some("XaeroWorldMap_1.39.4_Fabric_1.21.4.jar.disabled")
+        );
+
+        // Exact project_id in persisted manifest takes highest priority even for renamed jars.
+        let mut tracked = ResolvedMod::pending("custom-slug", "Renamed");
+        tracked.project_id = Some("9eGKb6K1".to_string());
+        tracked.file_name = Some("custom-renamed-minimap.jar".to_string());
+        assert_eq!(
+            match_installed_file(
+                &installed,
+                &[tracked],
+                "9eGKb6K1",
+                "simple-voice-chat",
+                "Simple Voice Chat",
+            ),
+            Some("custom-renamed-minimap.jar")
+        );
     }
 }

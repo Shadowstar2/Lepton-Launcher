@@ -28,8 +28,8 @@ use lepton_core::local_import::{import_local_content_detailed, LocalImportSummar
 use lepton_core::modrinth::{
     delete_installed_mod, delete_installed_resource_pack, delete_installed_shader,
     filename_matches_slug, list_installed_mods, list_installed_resource_packs,
-    list_installed_shaders, parse_mod_display_info, toggle_mod_enabled,
-    toggle_resource_pack_enabled, toggle_shader_enabled, ModrinthClient,
+    list_installed_shaders, match_installed_file, parse_mod_display_info, toggle_mod_enabled,
+    toggle_resource_pack_enabled, toggle_shader_enabled, InstallOutcome, ModrinthClient,
 };
 use lepton_core::mojang::MojangClient;
 use lepton_core::paths::LeptonPaths;
@@ -98,7 +98,9 @@ enum WorkerEvent {
     },
     ModIconFailed(String),
     ModInstalled {
+        instance_id: String,
         slug: String,
+        outcome: InstallOutcome,
         message: String,
     },
     ModInstallFailed(String),
@@ -503,8 +505,28 @@ impl LeptonApp {
                     self.mod_icons_pending.remove(&url);
                     self.cache_mod_icon(url, None);
                 }
-                WorkerEvent::ModInstalled { slug, message } => {
+                WorkerEvent::ModInstalled {
+                    instance_id,
+                    slug,
+                    outcome,
+                    message,
+                } => {
                     self.installing_slugs.remove(&slug);
+                    if let Some(inst) = self.instances.iter_mut().find(|i| i.id == instance_id) {
+                        for entry in std::iter::once(outcome.primary)
+                            .chain(outcome.installed_dependencies.into_iter())
+                        {
+                            if let Some(existing) = inst.mods.iter_mut().find(|m| {
+                                (m.project_id.is_some() && m.project_id == entry.project_id)
+                                    || m.slug.eq_ignore_ascii_case(&entry.slug)
+                            }) {
+                                *existing = entry;
+                            } else {
+                                inst.mods.push(entry);
+                            }
+                        }
+                        let _ = save_instance(&self.paths, inst);
+                    }
                     self.reload_installed_mods();
                     self.mod_notice = Some((message, theme::OK_GREEN));
                     self.status_line = format!("Installed mod: {slug}");
@@ -1017,23 +1039,43 @@ impl LeptonApp {
         let paths = self.paths.clone();
         let game_dir = PathBuf::from(&inst.game_dir);
         let known_ids: HashSet<String> = HashSet::new();
+        let instance_id = inst.id.clone();
         let slug = hit.slug.clone();
+        let project_id = hit.project_id.clone();
         let title = hit.title.clone();
         let mc_version = inst.minecraft_version.clone();
         let tx = self.tx.clone();
 
         self.rt.spawn(async move {
+            // Query by Modrinth project_id so renamed/plugin-typed projects (e.g. Simple Voice Chat 9eGKb6K1) resolve reliably.
+            let target_id = if project_id.trim().is_empty() {
+                slug.as_str()
+            } else {
+                project_id.as_str()
+            };
             match client
-                .install_project_with_deps(&paths, &game_dir, &slug, &title, &mc_version, &known_ids)
+                .install_project_with_deps(
+                    &paths,
+                    &game_dir,
+                    target_id,
+                    &title,
+                    &mc_version,
+                    &known_ids,
+                )
                 .await
             {
-                Ok(outcome) => {
+                Ok(mut outcome) => {
+                    // Preserve canonical Modrinth slug on primary entry for clean manifest tracking.
+                    if outcome.primary.slug == project_id {
+                        outcome.primary.slug = slug.clone();
+                    }
                     let msg = if outcome.installed_dependencies.is_empty() {
                         format!(
                             "Installed {title} ({})",
                             outcome
                                 .primary
                                 .version_number
+                                .clone()
                                 .unwrap_or_else(|| "latest".into())
                         )
                     } else {
@@ -1044,7 +1086,12 @@ impl LeptonApp {
                             .collect();
                         format!("Installed {title} (+ {})", dep_names.join(", "))
                     };
-                    let _ = tx.send(WorkerEvent::ModInstalled { slug, message: msg });
+                    let _ = tx.send(WorkerEvent::ModInstalled {
+                        instance_id,
+                        slug,
+                        outcome,
+                        message: msg,
+                    });
                 }
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::ModInstallFailed(format!("{title}: {e}")));
@@ -3030,11 +3077,14 @@ impl LeptonApp {
 
         let hits = self.mod_search_results.clone();
         for hit in &hits {
-            let matching_file = self
-                .installed_mods
-                .iter()
-                .find(|m| filename_matches_slug(&m.file_name, &hit.slug))
-                .map(|m| m.file_name.clone());
+            let matching_file = match_installed_file(
+                &self.installed_mods,
+                &active.mods,
+                &hit.project_id,
+                &hit.slug,
+                &hit.title,
+            )
+            .map(|s| s.to_string());
             let is_installing = self.installing_slugs.contains(&hit.slug);
 
             // Kick off lazy background icon fetch for visible search hits with an icon_url.
@@ -4007,6 +4057,23 @@ impl LeptonApp {
             };
             match res {
                 Ok(()) => {
+                    if kind == ContentKind::Mod {
+                        if let Some(inst) = self
+                            .instances
+                            .iter_mut()
+                            .find(|i| PathBuf::from(&i.game_dir) == game_dir)
+                        {
+                            let base_name = filename
+                                .strip_suffix(".disabled")
+                                .unwrap_or(&filename)
+                                .to_string();
+                            inst.mods.retain(|m| {
+                                m.file_name.as_deref() != Some(filename.as_str())
+                                    && m.file_name.as_deref() != Some(base_name.as_str())
+                            });
+                            let _ = save_instance(&self.paths, inst);
+                        }
+                    }
                     self.mod_notice = Some((
                         format!("Uninstalled {display_name}"),
                         theme::TEXT_MUTED,
