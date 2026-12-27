@@ -9,7 +9,8 @@ use lepton_core::auth::{offline_session, offline_uuid, AuthClient, DeviceCodeRes
 use lepton_core::fabric::FabricClient;
 use lepton_core::handoff::spawn_and_handoff;
 use lepton_core::instance::{
-    build_launch_spec, load_config, load_or_create_default_instance, save_config, save_instance,
+    load_config, load_or_create_default_instance, prepare_full_boot_spec, save_config,
+    save_instance,
 };
 use lepton_core::jvm::{
     build_jvm_settings, detect_system_memory, probe_java_version, recommended_heap_mb,
@@ -41,6 +42,11 @@ enum WorkerEvent {
         mods: Vec<ResolvedMod>,
         synced: bool,
     },
+    LaunchProgress {
+        label: String,
+        fraction: f32,
+    },
+    InstanceUpdated(InstanceConfig),
     LaunchHandedOff {
         jvm_pid: u32,
     },
@@ -65,6 +71,8 @@ pub struct LeptonApp {
 
     // UI state
     busy_label: Option<String>,
+    launch_progress: Option<(String, f32)>,
+    launch_error: Option<String>,
     status_line: String,
     allowlist_notice: Option<String>,
     auth_error: Option<String>,
@@ -129,6 +137,8 @@ impl LeptonApp {
             tx,
             rx,
             busy_label: None,
+            launch_progress: None,
+            launch_error: None,
             status_line: format!(
                 "Ready · Budget < {TOTAL_MEMORY_BUDGET_MB} MB total · Daemon < {DAEMON_MEMORY_BUDGET_MB} MB RSS"
             ),
@@ -207,8 +217,18 @@ impl LeptonApp {
                         format!("Resolved {count}/{total} curated optimization mods from Modrinth")
                     };
                 }
+                WorkerEvent::LaunchProgress { label, fraction } => {
+                    self.launch_progress = Some((label.clone(), fraction));
+                    self.busy_label = Some(label.clone());
+                    self.status_line = label;
+                }
+                WorkerEvent::InstanceUpdated(updated) => {
+                    self.instance = updated;
+                }
                 WorkerEvent::LaunchHandedOff { jvm_pid } => {
                     self.busy_label = None;
+                    self.launch_progress = Some((format!("Running (PID {jvm_pid})"), 1.0));
+                    self.launch_error = None;
                     self.status_line = format!(
                         "Game launched (PID {jvm_pid}). Handed off to lepton-daemon."
                     );
@@ -219,6 +239,8 @@ impl LeptonApp {
                 }
                 WorkerEvent::LaunchFailed(err) => {
                     self.busy_label = None;
+                    self.launch_progress = None;
+                    self.launch_error = Some(err.clone());
                     self.status_line = format!("Launch failed: {err}");
                 }
             }
@@ -319,42 +341,74 @@ impl LeptonApp {
 
     fn trigger_launch(&mut self, ctx: egui::Context) {
         let Some(session) = self.session.clone() else {
-            self.status_line =
-                "Sign in with Microsoft or enable Developer Mode in the bottom-right corner."
-                    .to_string();
+            let msg = "Sign in with Microsoft or enable Developer Mode in the bottom-right corner."
+                .to_string();
+            self.launch_error = Some(msg.clone());
+            self.status_line = msg;
             return;
         };
 
         let validation = validate_danger_zone(&self.config.danger_zone, self.system_mem.total_mb);
         if !validation.is_valid() {
-            self.status_line = format!("Blocked by JVM validation: {}", validation.errors.join(" | "));
+            let msg = format!("Blocked by JVM validation: {}", validation.errors.join(" | "));
+            self.launch_error = Some(msg.clone());
+            self.status_line = msg;
             self.active_tab = ActiveTab::Settings;
             self.danger_zone_open = true;
             return;
         }
 
-        let spec = match build_launch_spec(
-            &self.paths,
-            &self.instance,
-            &session,
-            &self.config.danger_zone,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                self.status_line = format!("Failed to prepare launch spec: {e}");
-                return;
-            }
-        };
+        self.launch_error = None;
+        self.launch_progress = Some(("Resolving manifest...".to_string(), 0.02));
+        self.busy_label = Some("Resolving manifest...".to_string());
 
-        self.busy_label = Some("Handing off to lepton-daemon...".to_string());
+        let http = self.http.clone();
+        let paths = self.paths.clone();
+        let mut instance = self.instance.clone();
+        let danger_zone = self.config.danger_zone.clone();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            match spawn_and_handoff(spec) {
-                Ok(jvm_pid) => {
-                    let _ = tx.send(WorkerEvent::LaunchHandedOff { jvm_pid });
-                }
+
+        self.rt.spawn(async move {
+            let progress_tx = tx.clone();
+            let progress_ctx = ctx.clone();
+            let spec_res = prepare_full_boot_spec(
+                &http,
+                &paths,
+                &mut instance,
+                &session,
+                &danger_zone,
+                move |stage| {
+                    let _ = progress_tx.send(WorkerEvent::LaunchProgress {
+                        label: stage.label(),
+                        fraction: stage.fraction(),
+                    });
+                    progress_ctx.request_repaint();
+                },
+            )
+            .await;
+
+            let _ = tx.send(WorkerEvent::InstanceUpdated(instance));
+            let spec = match spec_res {
+                Ok(s) => s,
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::LaunchFailed(e.to_string()));
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            let handoff_res = tokio::task::spawn_blocking(move || spawn_and_handoff(spec)).await;
+            match handoff_res {
+                Ok(Ok(jvm_pid)) => {
+                    let _ = tx.send(WorkerEvent::LaunchHandedOff { jvm_pid });
+                }
+                Ok(Err(e)) => {
+                    let _ = tx.send(WorkerEvent::LaunchFailed(e.to_string()));
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::LaunchFailed(format!(
+                        "Daemon handoff task panicked: {e}"
+                    )));
                 }
             }
             ctx.request_repaint();
@@ -687,6 +741,45 @@ impl LeptonApp {
                     self.resolve_fabric_loader(ctx.clone());
                 }
             });
+
+            if let Some((ref label, fraction)) = self.launch_progress {
+                ui.add_space(10.0);
+                let bar = egui::ProgressBar::new(fraction)
+                    .text(label.clone())
+                    .desired_width(ui.available_width())
+                    .animate(busy);
+                ui.add(bar);
+            }
+
+            let mut dismiss_error = false;
+            if let Some(ref err) = self.launch_error {
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(theme::DANGER_BG)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::ERR_RED))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("✖ {err}"))
+                                    .size(12.0)
+                                    .color(theme::ERR_RED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Dismiss").clicked() {
+                                        dismiss_error = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+            if dismiss_error {
+                self.launch_error = None;
+            }
         });
 
         ui.add_space(12.0);

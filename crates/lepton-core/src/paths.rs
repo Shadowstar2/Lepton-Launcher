@@ -10,6 +10,9 @@ pub struct LeptonPaths {
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub artifact_cache_dir: PathBuf,
+    pub libraries_dir: PathBuf,
+    pub assets_dir: PathBuf,
+    pub versions_dir: PathBuf,
     pub instances_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub config_file: PathBuf,
@@ -36,6 +39,10 @@ impl LeptonPaths {
 
     pub fn from_roots(config_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
         let artifact_cache_dir = cache_dir.join("artifacts");
+        let mc_cache_dir = cache_dir.join("minecraft");
+        let libraries_dir = mc_cache_dir.join("libraries");
+        let assets_dir = mc_cache_dir.join("assets");
+        let versions_dir = mc_cache_dir.join("versions");
         let instances_dir = data_dir.join("instances");
         let logs_dir = data_dir.join("logs");
         let config_file = config_dir.join("config.json");
@@ -49,6 +56,9 @@ impl LeptonPaths {
             data_dir,
             cache_dir,
             artifact_cache_dir,
+            libraries_dir,
+            assets_dir,
+            versions_dir,
             instances_dir,
             logs_dir,
             config_file,
@@ -63,6 +73,9 @@ impl LeptonPaths {
             &self.data_dir,
             &self.cache_dir,
             &self.artifact_cache_dir,
+            &self.libraries_dir,
+            &self.assets_dir,
+            &self.versions_dir,
             &self.instances_dir,
             &self.logs_dir,
         ] {
@@ -75,6 +88,46 @@ impl LeptonPaths {
     pub fn cached_artifact_path(&self, algo: &str, hash: &str) -> PathBuf {
         let prefix = hash.get(0..2).unwrap_or("00");
         self.artifact_cache_dir.join(algo).join(prefix).join(hash)
+    }
+
+    /// Returns the global directory for a cached Minecraft version.
+    pub fn version_dir(&self, mc_version: &str) -> PathBuf {
+        self.versions_dir.join(mc_version)
+    }
+
+    /// Returns the path to a cached vanilla Minecraft version JSON.
+    pub fn version_json_path(&self, mc_version: &str) -> PathBuf {
+        self.version_dir(mc_version).join(format!("{mc_version}.json"))
+    }
+
+    /// Returns the path to a cached vanilla Minecraft client JAR.
+    pub fn version_jar_path(&self, mc_version: &str) -> PathBuf {
+        self.version_dir(mc_version).join(format!("{mc_version}.jar"))
+    }
+
+    /// Returns the version-specific extracted natives directory.
+    pub fn natives_dir(&self, mc_version: &str) -> PathBuf {
+        self.version_dir(mc_version).join("natives")
+    }
+
+    /// Returns the cached path for a Fabric loader profile JSON.
+    pub fn fabric_profile_path(&self, mc_version: &str, loader_version: &str) -> PathBuf {
+        self.version_dir(mc_version)
+            .join(format!("fabric-loader-{loader_version}-{mc_version}.json"))
+    }
+
+    /// Returns the path to an asset index JSON inside `assets/indexes/`.
+    pub fn asset_index_path(&self, index_id: &str) -> PathBuf {
+        self.assets_dir
+            .join("indexes")
+            .join(format!("{index_id}.json"))
+    }
+
+    /// Returns the path to a hashed asset object inside `assets/objects/<hh>/<hash>`.
+    pub fn asset_object_path(&self, hash: &str) -> PathBuf {
+        let lower = hash.to_ascii_lowercase();
+        let prefix = lower.get(0..2).unwrap_or("00");
+        self.assets_dir.join("objects").join(prefix).join(&lower)
     }
 
     /// Returns the root folder for a named instance ID.

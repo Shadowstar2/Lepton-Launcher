@@ -2,12 +2,18 @@ use lepton_abi::{
     DangerZoneConfig, GcProfile, JvmSettings, JvmValidationReport, LeptonError, Result,
     SystemMemoryInfo, TOTAL_MEMORY_BUDGET_MB,
 };
+use std::collections::HashMap;
 use std::process::Command;
 use sysinfo::System;
+
+use crate::mojang::{evaluate_rules, ArgumentItem, ArgumentValue, MojangArguments};
 
 /// Safe default max heap (MB) targeting < 1 GB total launcher + game RSS on low-end systems.
 pub const SAFE_LOW_RAM_MAX_HEAP_MB: u64 = 768;
 pub const SAFE_LOW_RAM_MIN_HEAP_MB: u64 = 256;
+
+/// Brand string passed via `-Dminecraft.launcher.brand`.
+pub const LAUNCHER_BRAND: &str = "Lepton Launcher";
 
 /// Queries total and available physical RAM via `sysinfo`.
 pub fn detect_system_memory() -> SystemMemoryInfo {
@@ -213,9 +219,150 @@ pub fn build_jvm_settings(
     })
 }
 
+/// Replaces Mojang `${placeholder}` tokens in a JVM or game argument string.
+pub fn substitute_template(template: &str, vars: &HashMap<&str, String>) -> String {
+    let mut out = template.to_string();
+    for (key, value) in vars {
+        let token = format!("${{{key}}}");
+        if out.contains(&token) {
+            out = out.replace(&token, value);
+        }
+    }
+    out
+}
+
+/// Evaluates conditional Mojang argument entries and expands `${placeholder}` tokens.
+pub fn expand_argument_items(
+    items: &[ArgumentItem],
+    os_name: &str,
+    os_arch: &str,
+    vars: &HashMap<&str, String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            ArgumentItem::Simple(s) => out.push(substitute_template(s, vars)),
+            ArgumentItem::Conditional { rules, value } => {
+                if evaluate_rules(rules, os_name, os_arch) {
+                    match value {
+                        ArgumentValue::Single(s) => out.push(substitute_template(s, vars)),
+                        ArgumentValue::Multiple(list) => {
+                            for s in list {
+                                out.push(substitute_template(s, vars));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Assembles full JVM arguments and game arguments for a Minecraft + Fabric launch.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_launch_arguments(
+    base_jvm_args: &[String],
+    vanilla_args: Option<&MojangArguments>,
+    fabric_args: Option<&MojangArguments>,
+    legacy_game_args: Option<&str>,
+    os_name: &str,
+    os_arch: &str,
+    vars: &HashMap<&str, String>,
+) -> (Vec<String>, Vec<String>) {
+    let mut jvm_args = base_jvm_args.to_vec();
+
+    // Include Fabric & vanilla JVM args when present, avoiding duplicate -cp / library.path / brand flags.
+    let mut extra_jvm = Vec::new();
+    if let Some(va) = vanilla_args {
+        extra_jvm.extend(expand_argument_items(&va.jvm, os_name, os_arch, vars));
+    }
+    if let Some(fa) = fabric_args {
+        extra_jvm.extend(expand_argument_items(&fa.jvm, os_name, os_arch, vars));
+    }
+
+    let mut has_library_path = false;
+    let mut has_brand = false;
+    let mut has_version = false;
+    let mut has_cp = false;
+
+    for arg in extra_jvm {
+        if arg.starts_with("-Djava.library.path=") {
+            has_library_path = true;
+        } else if arg.starts_with("-Dminecraft.launcher.brand=") {
+            has_brand = true;
+        } else if arg.starts_with("-Dminecraft.launcher.version=") {
+            has_version = true;
+        } else if arg == "-cp" {
+            has_cp = true;
+        }
+        jvm_args.push(arg);
+    }
+
+    if !has_library_path {
+        if let Some(natives) = vars.get("natives_directory") {
+            jvm_args.push(format!("-Djava.library.path={natives}"));
+        }
+    }
+    if !has_brand {
+        jvm_args.push(format!("-Dminecraft.launcher.brand={LAUNCHER_BRAND}"));
+    }
+    if !has_version {
+        jvm_args.push(format!(
+            "-Dminecraft.launcher.version={}",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    if !has_cp {
+        if let Some(cp) = vars.get("classpath") {
+            jvm_args.push("-cp".to_string());
+            jvm_args.push(cp.clone());
+        }
+    }
+
+    let mut game_args = Vec::new();
+    if let Some(va) = vanilla_args {
+        if !va.game.is_empty() {
+            game_args.extend(expand_argument_items(&va.game, os_name, os_arch, vars));
+        }
+    }
+    if game_args.is_empty() {
+        if let Some(legacy) = legacy_game_args {
+            for token in legacy.split_whitespace() {
+                game_args.push(substitute_template(token, vars));
+            }
+        } else {
+            // Safe fallback when version JSON omits explicit arguments.
+            let default_flags = [
+                ("--username", "auth_player_name"),
+                ("--version", "version_name"),
+                ("--gameDir", "game_directory"),
+                ("--assetsDir", "assets_root"),
+                ("--assetIndex", "assets_index_name"),
+                ("--uuid", "auth_uuid"),
+                ("--accessToken", "auth_access_token"),
+                ("--userType", "user_type"),
+                ("--versionType", "version_type"),
+            ];
+            for (flag, key) in default_flags {
+                if let Some(val) = vars.get(key) {
+                    game_args.push(flag.to_string());
+                    game_args.push(val.clone());
+                }
+            }
+        }
+    }
+    if let Some(fa) = fabric_args {
+        game_args.extend(expand_argument_items(&fa.game, os_name, os_arch, vars));
+    }
+
+    (jvm_args, game_args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mojang::{MojangRule, OsRule};
 
     #[test]
     fn parses_modern_and_legacy_java_versions() {
@@ -256,5 +403,72 @@ mod tests {
         assert!(settings.max_heap_mb <= SAFE_LOW_RAM_MAX_HEAP_MB);
         assert_eq!(settings.gc_profile, GcProfile::LowRamG1);
         assert!(settings.args.iter().any(|a| a == "-XX:+UseG1GC"));
+    }
+
+    #[test]
+    fn substitutes_mojang_launch_placeholders_and_rules() {
+        let mut vars = HashMap::new();
+        vars.insert("auth_player_name", "LeptonDev".to_string());
+        vars.insert("version_name", "fabric-loader-0.16.9-1.21.4".to_string());
+        vars.insert("game_directory", "C:\\game".to_string());
+        vars.insert("assets_root", "C:\\assets".to_string());
+        vars.insert("assets_index_name", "19".to_string());
+        vars.insert("auth_uuid", "12345678".to_string());
+        vars.insert("auth_access_token", "0".to_string());
+        vars.insert("user_type", "legacy".to_string());
+        vars.insert("version_type", "release".to_string());
+        vars.insert("natives_directory", "C:\\natives".to_string());
+        vars.insert("launcher_name", LAUNCHER_BRAND.to_string());
+        vars.insert("launcher_version", "1.0.0".to_string());
+        vars.insert("classpath", "a.jar;b.jar".to_string());
+
+        let vanilla = MojangArguments {
+            jvm: vec![
+                ArgumentItem::Conditional {
+                    rules: vec![MojangRule {
+                        action: "allow".to_string(),
+                        os: Some(OsRule {
+                            name: Some("osx".to_string()),
+                            arch: None,
+                            version: None,
+                        }),
+                        features: None,
+                    }],
+                    value: ArgumentValue::Single("-XstartOnFirstThread".to_string()),
+                },
+                ArgumentItem::Simple("-Djava.library.path=${natives_directory}".to_string()),
+                ArgumentItem::Simple("-Dminecraft.launcher.brand=${launcher_name}".to_string()),
+                ArgumentItem::Simple("-Dminecraft.launcher.version=${launcher_version}".to_string()),
+                ArgumentItem::Simple("-cp".to_string()),
+                ArgumentItem::Simple("${classpath}".to_string()),
+            ],
+            game: vec![
+                ArgumentItem::Simple("--username".to_string()),
+                ArgumentItem::Simple("${auth_player_name}".to_string()),
+                ArgumentItem::Simple("--accessToken".to_string()),
+                ArgumentItem::Simple("${auth_access_token}".to_string()),
+                ArgumentItem::Simple("--userType".to_string()),
+                ArgumentItem::Simple("${user_type}".to_string()),
+            ],
+        };
+
+        let (jvm_args, game_args) = assemble_launch_arguments(
+            &["-Xms256M".to_string(), "-Xmx768M".to_string()],
+            Some(&vanilla),
+            None,
+            None,
+            "windows",
+            "x86_64",
+            &vars,
+        );
+
+        assert!(!jvm_args.contains(&"-XstartOnFirstThread".to_string()));
+        assert!(jvm_args.contains(&"-Djava.library.path=C:\\natives".to_string()));
+        assert!(jvm_args.contains(&format!("-Dminecraft.launcher.brand={LAUNCHER_BRAND}")));
+        assert!(jvm_args.contains(&"a.jar;b.jar".to_string()));
+        assert_eq!(
+            game_args,
+            vec!["--username", "LeptonDev", "--accessToken", "0", "--userType", "legacy"]
+        );
     }
 }

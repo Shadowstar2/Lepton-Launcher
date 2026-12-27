@@ -23,7 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 uuid = { version = "1", features = ["serde", "v3", "v4"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "net", "io-util", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 sha1 = "0.10"
 sha2 = "0.10"
@@ -35,6 +35,7 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 chrono = { version = "0.4", features = ["serde"] }
 rand = "0.8"
 open = "5"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 
 [profile.release]

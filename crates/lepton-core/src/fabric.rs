@@ -1,8 +1,43 @@
 use lepton_abi::{FabricLoaderVersion, LeptonError, Result};
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+
+use crate::mojang::{
+    maven_coord_to_rel_path, maven_dedup_key, resolve_vanilla_library_entries, MojangArguments,
+    MojangLibrary, ResolvedLibrary,
+};
+use crate::paths::LeptonPaths;
 
 const FABRIC_META_BASE: &str = "https://meta.fabricmc.net/v2";
+const FABRIC_MAVEN_DEFAULT: &str = "https://maven.fabricmc.net";
+
+/// Typed representation of Fabric Meta's `/profile/json` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FabricProfileJson {
+    pub id: String,
+    #[serde(rename = "inheritsFrom")]
+    pub inherits_from: String,
+    #[serde(rename = "mainClass")]
+    pub main_class: String,
+    #[serde(default)]
+    pub arguments: Option<MojangArguments>,
+    #[serde(default)]
+    pub libraries: Vec<FabricLibrary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FabricLibrary {
+    pub name: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub sha1: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
+}
 
 /// Client for resolving Fabric loader versions and launch profiles.
 #[derive(Clone)]
@@ -57,7 +92,7 @@ impl FabricClient {
             })
     }
 
-    /// Fetches the Fabric launcher profile JSON containing mainClass and library coordinates.
+    /// Fetches the raw Fabric launcher profile JSON.
     pub async fn fetch_profile_json(
         &self,
         mc_version: &str,
@@ -80,5 +115,164 @@ impl FabricClient {
         resp.json::<serde_json::Value>()
             .await
             .map_err(|e| LeptonError::Http(e.to_string()))
+    }
+
+    /// Fetches and caches the typed Fabric launcher profile JSON on disk.
+    pub async fn fetch_and_cache_profile(
+        &self,
+        paths: &LeptonPaths,
+        mc_version: &str,
+        loader_version: &str,
+    ) -> Result<FabricProfileJson> {
+        let cached = paths.fabric_profile_path(mc_version, loader_version);
+        if cached.exists() {
+            if let Ok(raw) = fs::read_to_string(&cached) {
+                if let Ok(parsed) = serde_json::from_str::<FabricProfileJson>(&raw) {
+                    return Ok(parsed);
+                }
+            }
+        }
+
+        let value = self.fetch_profile_json(mc_version, loader_version).await?;
+        let parsed: FabricProfileJson = serde_json::from_value(value.clone())?;
+        LeptonPaths::ensure_parent(&cached)?;
+        fs::write(&cached, serde_json::to_string_pretty(&value)?)?;
+        Ok(parsed)
+    }
+}
+
+/// Merges vanilla and Fabric libraries, deduplicating by Maven key (`group:artifact` or
+/// `group:artifact:classifier`) so Fabric's library versions take precedence.
+pub fn merge_and_dedup_libraries(
+    vanilla_libs: &[MojangLibrary],
+    fabric_libs: &[FabricLibrary],
+    os_name: &str,
+    os_arch: &str,
+) -> Vec<ResolvedLibrary> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: HashMap<String, ResolvedLibrary> = HashMap::new();
+
+    for lib in vanilla_libs {
+        for resolved in resolve_vanilla_library_entries(lib, os_name, os_arch) {
+            if !map.contains_key(&resolved.dedup_key) {
+                order.push(resolved.dedup_key.clone());
+            }
+            map.insert(resolved.dedup_key.clone(), resolved);
+        }
+    }
+
+    // Apply Fabric libraries second so they override matching vanilla group:artifact versions.
+    for flib in fabric_libs {
+        let Ok(rel_path) = maven_coord_to_rel_path(&flib.name) else {
+            continue;
+        };
+        let key = maven_dedup_key(&flib.name);
+        let base_url = flib
+            .url
+            .as_deref()
+            .unwrap_or(FABRIC_MAVEN_DEFAULT)
+            .trim_end_matches('/');
+        let resolved = ResolvedLibrary {
+            dedup_key: key.clone(),
+            maven_name: flib.name.clone(),
+            relative_path: rel_path.clone(),
+            url: format!("{base_url}/{rel_path}"),
+            sha1: flib.sha1.clone(),
+            is_native: false,
+            extract_excludes: Vec::new(),
+        };
+        if !map.contains_key(&key) {
+            order.push(key.clone());
+        }
+        map.insert(key, resolved);
+    }
+
+    order.into_iter().filter_map(|k| map.remove(&k)).collect()
+}
+
+/// Builds an OS-specific Java classpath string (`;` on Windows, `:` on Unix).
+pub fn build_classpath(jar_paths: &[PathBuf]) -> String {
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    jar_paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mojang::{LibraryArtifact, LibraryDownloads};
+
+    #[test]
+    fn fabric_libraries_override_vanilla_by_group_artifact() {
+        let vanilla = vec![
+            MojangLibrary {
+                name: "org.ow2.asm:asm:9.6".to_string(),
+                url: None,
+                downloads: Some(LibraryDownloads {
+                    artifact: Some(LibraryArtifact {
+                        path: Some("org/ow2/asm/asm/9.6/asm-9.6.jar".to_string()),
+                        sha1: None,
+                        size: None,
+                        url: "https://libraries.minecraft.net/org/ow2/asm/asm/9.6/asm-9.6.jar"
+                            .to_string(),
+                    }),
+                    classifiers: HashMap::new(),
+                }),
+                rules: Vec::new(),
+                natives: None,
+                extract: None,
+            },
+            MojangLibrary {
+                name: "com.mojang:brigadier:1.3.10".to_string(),
+                url: None,
+                downloads: Some(LibraryDownloads {
+                    artifact: Some(LibraryArtifact {
+                        path: Some("com/mojang/brigadier/1.3.10/brigadier-1.3.10.jar".to_string()),
+                        sha1: None,
+                        size: None,
+                        url: "https://libraries.minecraft.net/com/mojang/brigadier/1.3.10/brigadier-1.3.10.jar".to_string(),
+                    }),
+                    classifiers: HashMap::new(),
+                }),
+                rules: Vec::new(),
+                natives: None,
+                extract: None,
+            },
+        ];
+
+        let fabric = vec![
+            FabricLibrary {
+                name: "org.ow2.asm:asm:9.7.1".to_string(),
+                url: Some("https://maven.fabricmc.net/".to_string()),
+                sha1: None,
+                size: None,
+            },
+            FabricLibrary {
+                name: "net.fabricmc:fabric-loader:0.16.9".to_string(),
+                url: Some("https://maven.fabricmc.net/".to_string()),
+                sha1: None,
+                size: None,
+            },
+        ];
+
+        let merged = merge_and_dedup_libraries(&vanilla, &fabric, "windows", "x86_64");
+        assert_eq!(merged.len(), 3);
+        let asm = merged
+            .iter()
+            .find(|l| l.dedup_key == "org.ow2.asm:asm")
+            .unwrap();
+        assert_eq!(asm.maven_name, "org.ow2.asm:asm:9.7.1");
+        assert!(asm.url.starts_with("https://maven.fabricmc.net/"));
+    }
+
+    #[test]
+    fn classpath_uses_platform_separator() {
+        let jars = vec![PathBuf::from("a.jar"), PathBuf::from("b.jar")];
+        let cp = build_classpath(&jars);
+        let expected_sep = if cfg!(windows) { ";" } else { ":" };
+        assert_eq!(cp, format!("a.jar{expected_sep}b.jar"));
     }
 }
