@@ -25,9 +25,10 @@ use lepton_core::jvm::{
     RAM_SLIDER_MIN_MB, RAM_SLIDER_STEP_MB,
 };
 use lepton_core::modrinth::{
-    delete_installed_mod, delete_installed_shader, filename_matches_slug, list_installed_mods,
-    list_installed_shaders, parse_mod_display_info, toggle_mod_enabled, toggle_shader_enabled,
-    ModrinthClient,
+    delete_installed_mod, delete_installed_resource_pack, delete_installed_shader,
+    filename_matches_slug, list_installed_mods, list_installed_resource_packs,
+    list_installed_shaders, parse_mod_display_info, toggle_mod_enabled,
+    toggle_resource_pack_enabled, toggle_shader_enabled, ModrinthClient,
 };
 use lepton_core::mojang::MojangClient;
 use lepton_core::paths::LeptonPaths;
@@ -42,6 +43,7 @@ enum ActivePage {
     Instances,
     Mods,
     Shaders,
+    ResourcePacks,
     Settings,
 }
 
@@ -51,10 +53,30 @@ enum ModsSubTab {
     Browse,
 }
 
-struct UninstallModTarget {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentKind {
+    Mod,
+    Shader,
+    ResourcePack,
+}
+
+impl ContentKind {
+    fn title(&self) -> &'static str {
+        match self {
+            ContentKind::Mod => "Mod",
+            ContentKind::Shader => "Shader",
+            ContentKind::ResourcePack => "Resource Pack",
+        }
+    }
+}
+
+struct ConfirmUninstall {
+    kind: ContentKind,
     display_name: String,
-    file_name: String,
+    filename: String,
     game_dir: PathBuf,
+    #[allow(dead_code)]
+    project_id: Option<String>,
 }
 
 enum WorkerEvent {
@@ -73,6 +95,13 @@ enum WorkerEvent {
         message: String,
     },
     ShaderInstallFailed(String),
+    ResourcePackSearchResults(Vec<ModSearchHit>),
+    ResourcePackSearchFailed(String),
+    ResourcePackInstalled {
+        slug: String,
+        message: String,
+    },
+    ResourcePackInstallFailed(String),
     ModIconLoaded {
         url: String,
         rgba: Vec<u8>,
@@ -165,7 +194,7 @@ pub struct LeptonApp {
     mod_search_last_input: Option<Instant>,
     focus_mod_search: bool,
     installing_slugs: HashSet<String>,
-    confirm_uninstall_mod: Option<UninstallModTarget>,
+    confirm_uninstall: Option<ConfirmUninstall>,
     mod_icons: HashMap<String, Option<TextureHandle>>,
     mod_icon_order: VecDeque<String>,
     mod_icons_pending: HashSet<String>,
@@ -181,6 +210,18 @@ pub struct LeptonApp {
     shader_search_dirty: bool,
     shader_search_last_input: Option<Instant>,
     installing_shader_slugs: HashSet<String>,
+
+    // Resource Packs state
+    rp_tab: ModsSubTab,
+    installed_resource_packs: Vec<InstalledModEntry>,
+    rp_search_query: String,
+    rp_search_results: Vec<ModSearchHit>,
+    rp_search_loading: bool,
+    rp_search_error: Option<String>,
+    rp_search_loaded_for: Option<String>,
+    rp_search_dirty: bool,
+    rp_search_last_input: Option<Instant>,
+    installing_rp_slugs: HashSet<String>,
 
     // Async messaging
     tx: Sender<WorkerEvent>,
@@ -226,6 +267,9 @@ impl LeptonApp {
             list_installed_mods(std::path::Path::new(&instances[0].game_dir)).unwrap_or_default();
         let installed_shaders =
             list_installed_shaders(std::path::Path::new(&instances[0].game_dir))
+                .unwrap_or_default();
+        let installed_resource_packs =
+            list_installed_resource_packs(std::path::Path::new(&instances[0].game_dir))
                 .unwrap_or_default();
 
         let token_store = PlatformTokenStore::new(&paths.token_file);
@@ -286,7 +330,7 @@ impl LeptonApp {
             mod_search_last_input: None,
             focus_mod_search: false,
             installing_slugs: HashSet::new(),
-            confirm_uninstall_mod: None,
+            confirm_uninstall: None,
             mod_icons: HashMap::new(),
             mod_icon_order: VecDeque::new(),
             mod_icons_pending: HashSet::new(),
@@ -300,6 +344,16 @@ impl LeptonApp {
             shader_search_dirty: false,
             shader_search_last_input: None,
             installing_shader_slugs: HashSet::new(),
+            rp_tab: ModsSubTab::Installed,
+            installed_resource_packs,
+            rp_search_query: String::new(),
+            rp_search_results: Vec::new(),
+            rp_search_loading: false,
+            rp_search_error: None,
+            rp_search_loaded_for: None,
+            rp_search_dirty: false,
+            rp_search_last_input: None,
+            installing_rp_slugs: HashSet::new(),
             tx,
             rx,
             busy_label: None,
@@ -328,6 +382,7 @@ impl LeptonApp {
         self.selected_instance_id = id;
         self.mod_search_loaded_for = None;
         self.shader_search_loaded_for = None;
+        self.rp_search_loaded_for = None;
         self.reload_installed_mods();
     }
 
@@ -336,9 +391,12 @@ impl LeptonApp {
         if let Some(dir) = dir {
             self.installed_mods = list_installed_mods(&dir).unwrap_or_default();
             self.installed_shaders = list_installed_shaders(&dir).unwrap_or_default();
+            self.installed_resource_packs =
+                list_installed_resource_packs(&dir).unwrap_or_default();
         } else {
             self.installed_mods.clear();
             self.installed_shaders.clear();
+            self.installed_resource_packs.clear();
         }
     }
 
@@ -411,6 +469,26 @@ impl LeptonApp {
                     self.installing_shader_slugs.clear();
                     self.mod_notice = Some((err.clone(), theme::ERR_RED));
                     self.status_line = format!("Shader install failed: {err}");
+                }
+                WorkerEvent::ResourcePackSearchResults(hits) => {
+                    self.rp_search_results = hits;
+                    self.rp_search_loading = false;
+                    self.rp_search_error = None;
+                }
+                WorkerEvent::ResourcePackSearchFailed(err) => {
+                    self.rp_search_loading = false;
+                    self.rp_search_error = Some(err);
+                }
+                WorkerEvent::ResourcePackInstalled { slug, message } => {
+                    self.installing_rp_slugs.remove(&slug);
+                    self.reload_installed_mods();
+                    self.mod_notice = Some((message, theme::OK_GREEN));
+                    self.status_line = format!("Installed resource pack: {slug}");
+                }
+                WorkerEvent::ResourcePackInstallFailed(err) => {
+                    self.installing_rp_slugs.clear();
+                    self.mod_notice = Some((err.clone(), theme::ERR_RED));
+                    self.status_line = format!("Resource pack install failed: {err}");
                 }
                 WorkerEvent::ModIconLoaded {
                     url,
@@ -577,6 +655,73 @@ impl LeptonApp {
                 }
                 None => {
                     let _ = tx.send(WorkerEvent::ModIconFailed(url_owned));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn run_resource_pack_search(&mut self, ctx: egui::Context) {
+        let Some(inst) = self.active_instance().cloned() else {
+            return;
+        };
+        self.rp_search_loading = true;
+        self.rp_search_error = None;
+        self.rp_search_loaded_for = Some(format!(
+            "{}:{}:{}",
+            inst.id, inst.minecraft_version, self.rp_search_query
+        ));
+        let query = self.rp_search_query.clone();
+        let client = ModrinthClient::new(self.http.clone());
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match client
+                .search_resource_packs(&query, &inst.minecraft_version, 20)
+                .await
+            {
+                Ok(hits) => {
+                    let _ = tx.send(WorkerEvent::ResourcePackSearchResults(hits));
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::ResourcePackSearchFailed(e.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_resource_pack_from_browser(&mut self, ctx: egui::Context, hit: &ModSearchHit) {
+        let Some(inst) = self.active_instance().cloned() else {
+            return;
+        };
+        if self.installing_rp_slugs.contains(&hit.slug) {
+            return;
+        }
+        self.installing_rp_slugs.insert(hit.slug.clone());
+        let client = ModrinthClient::new(self.http.clone());
+        let paths = self.paths.clone();
+        let game_dir = PathBuf::from(&inst.game_dir);
+        let slug = hit.slug.clone();
+        let title = hit.title.clone();
+        let mc_version = inst.minecraft_version.clone();
+        let tx = self.tx.clone();
+
+        self.rt.spawn(async move {
+            match client
+                .install_resource_pack(&paths, &game_dir, &slug, &title, &mc_version)
+                .await
+            {
+                Ok(resolved) => {
+                    let msg = format!(
+                        "Installed {title} ({})",
+                        resolved.version_number.unwrap_or_else(|| "latest".into())
+                    );
+                    let _ = tx.send(WorkerEvent::ResourcePackInstalled { slug, message: msg });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::ResourcePackInstallFailed(format!(
+                        "{title}: {e}"
+                    )));
                 }
             }
             ctx.request_repaint();
@@ -981,6 +1126,7 @@ impl LeptonApp {
                     (ActivePage::Instances, "▦", "Instances"),
                     (ActivePage::Mods, "◈", "Mods"),
                     (ActivePage::Shaders, "✦", "Shaders"),
+                    (ActivePage::ResourcePacks, "▤", "Resource Packs"),
                     (ActivePage::Settings, "⚙", "Settings"),
                 ] {
                     let active = self.active_page == page;
@@ -1010,7 +1156,10 @@ impl LeptonApp {
                     .min_size(egui::vec2(ui.available_width(), 36.0));
                     if ui.add(btn).clicked() {
                         self.active_page = page;
-                        if matches!(page, ActivePage::Mods | ActivePage::Shaders) {
+                        if matches!(
+                            page,
+                            ActivePage::Mods | ActivePage::Shaders | ActivePage::ResourcePacks
+                        ) {
                             self.reload_installed_mods();
                         }
                     }
@@ -2115,13 +2264,14 @@ impl LeptonApp {
             });
         } else {
             let mut toggle_name: Option<String> = None;
-            let mut delete_name: Option<String> = None;
+            let mut uninstall_target: Option<(String, String)> = None;
             for entry in &self.installed_shaders {
                 let display = entry
                     .file_name
                     .strip_suffix(".zip.disabled")
                     .or_else(|| entry.file_name.strip_suffix(".zip"))
-                    .unwrap_or(&entry.file_name);
+                    .unwrap_or(&entry.file_name)
+                    .to_string();
                 theme::mod_row_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -2138,7 +2288,7 @@ impl LeptonApp {
                         }
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new(display)
+                            RichText::new(&display)
                                 .size(13.0)
                                 .strong()
                                 .color(if entry.enabled {
@@ -2150,11 +2300,12 @@ impl LeptonApp {
                         .on_hover_text(&entry.file_name);
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::ghost_danger_button(ui, "Remove")
+                            if theme::uninstall_button(ui, "Uninstall", 82.0)
                                 .on_hover_text(&entry.file_name)
                                 .clicked()
                             {
-                                delete_name = Some(entry.file_name.clone());
+                                uninstall_target =
+                                    Some((display.clone(), entry.file_name.clone()));
                             }
                             ui.add_space(4.0);
                             let (txt, bg, border, col) = if entry.enabled {
@@ -2201,14 +2352,14 @@ impl LeptonApp {
                     Err(e) => self.mod_notice = Some((e.to_string(), theme::ERR_RED)),
                 }
             }
-            if let Some(name) = delete_name {
-                match delete_installed_shader(&game_dir, &name) {
-                    Ok(()) => {
-                        self.mod_notice = Some((format!("Removed {name}"), theme::TEXT_MUTED));
-                        self.reload_installed_mods();
-                    }
-                    Err(e) => self.mod_notice = Some((e.to_string(), theme::ERR_RED)),
-                }
+            if let Some((display_name, filename)) = uninstall_target {
+                self.confirm_uninstall = Some(ConfirmUninstall {
+                    kind: ContentKind::Shader,
+                    display_name,
+                    filename,
+                    game_dir: game_dir.clone(),
+                    project_id: None,
+                });
             }
         }
 
@@ -2293,24 +2444,19 @@ impl LeptonApp {
             return;
         }
 
-        let installed_lower: Vec<String> = self
-            .installed_shaders
-            .iter()
-            .map(|s| s.file_name.to_ascii_lowercase())
-            .collect();
         let hits = self.shader_search_results.clone();
 
         for hit in &hits {
-            let slug_lower = hit.slug.to_ascii_lowercase();
-            let title_token = hit
-                .title
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let already_installed = installed_lower
+            let title_token = hit.title.split_whitespace().next().unwrap_or("");
+            let matching_file = self
+                .installed_shaders
                 .iter()
-                .any(|f| f.contains(&slug_lower) || (!title_token.is_empty() && f.contains(&title_token)));
+                .find(|s| {
+                    filename_matches_slug(&s.file_name, &hit.slug)
+                        || (!title_token.is_empty()
+                            && filename_matches_slug(&s.file_name, title_token))
+                })
+                .map(|s| s.file_name.clone());
             let is_installing = self.installing_shader_slugs.contains(&hit.slug);
 
             if let Some(ref icon_url) = hit.icon_url {
@@ -2387,15 +2533,16 @@ impl LeptonApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if is_installing {
                                 ui.spinner();
-                            } else if already_installed {
-                                ui.add_enabled(
-                                    false,
-                                    egui::Button::new(
-                                        RichText::new("✓ Installed").color(theme::OK_GREEN),
-                                    )
-                                    .fill(Color32::from_rgb(20, 44, 36))
-                                    .min_size(egui::vec2(96.0, 32.0)),
-                                );
+                            } else if let Some(ref installed_file) = matching_file {
+                                if theme::uninstall_button(ui, "Uninstall", 96.0).clicked() {
+                                    self.confirm_uninstall = Some(ConfirmUninstall {
+                                        kind: ContentKind::Shader,
+                                        display_name: hit.title.clone(),
+                                        filename: installed_file.clone(),
+                                        game_dir: PathBuf::from(&active.game_dir),
+                                        project_id: Some(hit.project_id.clone()),
+                                    });
+                                }
                             } else {
                                 let btn = egui::Button::new(
                                     RichText::new("Install")
@@ -2479,7 +2626,7 @@ impl LeptonApp {
         }
 
         let mut toggle_name: Option<String> = None;
-        let mut delete_name: Option<String> = None;
+        let mut uninstall_target: Option<(String, String)> = None;
         let game_dir = PathBuf::from(&active.game_dir);
 
         for entry in &self.installed_mods {
@@ -2530,11 +2677,11 @@ impl LeptonApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::ghost_danger_button(ui, "Remove")
+                        if theme::uninstall_button(ui, "Uninstall", 82.0)
                             .on_hover_text(&entry.file_name)
                             .clicked()
                         {
-                            delete_name = Some(entry.file_name.clone());
+                            uninstall_target = Some((display_name.clone(), entry.file_name.clone()));
                         }
 
                         ui.add_space(4.0);
@@ -2588,13 +2735,14 @@ impl LeptonApp {
                 }
             }
         }
-        if let Some(name) = delete_name {
-            if let Err(e) = delete_installed_mod(&game_dir, &name) {
-                self.mod_notice = Some((e.to_string(), theme::ERR_RED));
-            } else {
-                self.mod_notice = Some((format!("Removed {name}"), theme::TEXT_MUTED));
-                self.reload_installed_mods();
-            }
+        if let Some((display_name, filename)) = uninstall_target {
+            self.confirm_uninstall = Some(ConfirmUninstall {
+                kind: ContentKind::Mod,
+                display_name,
+                filename,
+                game_dir: game_dir.clone(),
+                project_id: None,
+            });
         }
     }
 
@@ -2788,10 +2936,12 @@ impl LeptonApp {
                                 ui.spinner();
                             } else if let Some(ref installed_file) = matching_file {
                                 if theme::uninstall_button(ui, "Uninstall", 96.0).clicked() {
-                                    self.confirm_uninstall_mod = Some(UninstallModTarget {
+                                    self.confirm_uninstall = Some(ConfirmUninstall {
+                                        kind: ContentKind::Mod,
                                         display_name: hit.title.clone(),
-                                        file_name: installed_file.clone(),
+                                        filename: installed_file.clone(),
                                         game_dir: PathBuf::from(&active.game_dir),
+                                        project_id: Some(hit.project_id.clone()),
                                     });
                                 }
                             } else {
@@ -3145,11 +3295,477 @@ impl LeptonApp {
             });
         });
     }
-    fn render_uninstall_mod_modal(&mut self, ctx: &egui::Context) {
-        let Some((display_name, file_name, game_dir)) = self
-            .confirm_uninstall_mod
+    fn render_resource_packs_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(active) = self.active_instance().cloned() else {
+            ui.label("Create an instance first.");
+            return;
+        };
+        let game_dir = PathBuf::from(&active.game_dir);
+
+        // Top header with instance selector
+        ui.horizontal(|ui| {
+            ui.heading(
+                RichText::new("Resource Packs")
+                    .size(22.0)
+                    .strong()
+                    .color(theme::TEXT_BRIGHT),
+            );
+            ui.add_space(12.0);
+            let mut switch_to = None;
+            egui::ComboBox::from_id_salt("rp_instance_picker")
+                .selected_text(format!("{} ({})", active.name, active.minecraft_version))
+                .show_ui(ui, |ui| {
+                    for inst in &self.instances {
+                        if ui
+                            .selectable_label(
+                                inst.id == active.id,
+                                format!(
+                                    "{} ({} · {})",
+                                    inst.name,
+                                    inst.minecraft_version,
+                                    inst.loader.display_name()
+                                ),
+                            )
+                            .clicked()
+                        {
+                            switch_to = Some(inst.id.clone());
+                        }
+                    }
+                });
+            if let Some(id) = switch_to {
+                self.select_instance(id);
+            }
+
+            let (bg, border, fg) = theme::loader_badge_colors(active.loader);
+            theme::pill_frame(bg, border).show(ui, |ui| {
+                ui.label(RichText::new(active.loader.display_name()).size(11.5).color(fg));
+            });
+        });
+
+        // Segmented tab bar
+        egui::Frame::new()
+            .fill(theme::BG_INPUT)
+            .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (tab, label) in [
+                        (
+                            ModsSubTab::Installed,
+                            format!("Installed ({})", self.installed_resource_packs.len()),
+                        ),
+                        (ModsSubTab::Browse, "Browse Modrinth".to_string()),
+                    ] {
+                        let is_active = self.rp_tab == tab;
+                        let fill = if is_active {
+                            theme::BG_HOVER
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let border = if is_active {
+                            egui::Stroke::new(1.0_f32, theme::ACCENT_CYAN)
+                        } else {
+                            egui::Stroke::NONE
+                        };
+                        let text_col = if is_active {
+                            theme::TEXT_BRIGHT
+                        } else {
+                            theme::TEXT_MUTED
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(label).size(13.0).strong().color(text_col),
+                        )
+                        .fill(fill)
+                        .stroke(border)
+                        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                        .min_size(egui::vec2(148.0, 32.0));
+                        if ui.add(btn).clicked() {
+                            self.rp_tab = tab;
+                            if tab == ModsSubTab::Installed {
+                                self.reload_installed_mods();
+                            } else {
+                                let key = format!(
+                                    "{}:{}:{}",
+                                    active.id, active.minecraft_version, self.rp_search_query
+                                );
+                                if self.rp_search_loaded_for.as_deref() != Some(key.as_str()) {
+                                    self.run_resource_pack_search(ctx.clone());
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+
+        if let Some((ref notice, color)) = self.mod_notice {
+            ui.label(RichText::new(notice).size(12.0).color(color));
+        }
+
+        match self.rp_tab {
+            ModsSubTab::Installed => {
+                ui.horizontal(|ui| {
+                    let add_btn = egui::Button::new(
+                        RichText::new("+ Add Resource Packs")
+                            .strong()
+                            .color(Color32::from_rgb(10, 14, 20)),
+                    )
+                    .fill(theme::ACCENT_CYAN)
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                    .min_size(egui::vec2(156.0, 32.0));
+                    if ui.add(add_btn).clicked() {
+                        self.rp_tab = ModsSubTab::Browse;
+                        let key = format!(
+                            "{}:{}:{}",
+                            active.id, active.minecraft_version, self.rp_search_query
+                        );
+                        if self.rp_search_loaded_for.as_deref() != Some(key.as_str()) {
+                            self.run_resource_pack_search(ctx.clone());
+                        }
+                    }
+                    if theme::secondary_button(ui, "Refresh").clicked() {
+                        self.reload_installed_mods();
+                    }
+                });
+
+                if self.installed_resource_packs.is_empty() {
+                    theme::card_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(
+                                "No resource packs installed yet. Works on Fabric, Legacy Fabric, and Vanilla — click \"+ Add Resource Packs\" to browse Modrinth.",
+                            )
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    });
+                    return;
+                }
+
+                let mut toggle_name: Option<String> = None;
+                let mut uninstall_target: Option<(String, String)> = None;
+                for entry in &self.installed_resource_packs {
+                    let display = entry
+                        .file_name
+                        .strip_suffix(".zip.disabled")
+                        .or_else(|| entry.file_name.strip_suffix(".zip"))
+                        .unwrap_or(&entry.file_name)
+                        .to_string();
+                    theme::mod_row_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let mut enabled = entry.enabled;
+                            if theme::toggle_switch(ui, &mut enabled, theme::ACCENT_CYAN)
+                                .on_hover_text(if entry.enabled {
+                                    "Disable resource pack"
+                                } else {
+                                    "Enable resource pack"
+                                })
+                                .changed()
+                            {
+                                toggle_name = Some(entry.file_name.clone());
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(&display)
+                                    .size(13.0)
+                                    .strong()
+                                    .color(if entry.enabled {
+                                        theme::TEXT_BRIGHT
+                                    } else {
+                                        theme::TEXT_DIM
+                                    }),
+                            )
+                            .on_hover_text(&entry.file_name);
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::uninstall_button(ui, "Uninstall", 82.0)
+                                        .on_hover_text(&entry.file_name)
+                                        .clicked()
+                                    {
+                                        uninstall_target =
+                                            Some((display.clone(), entry.file_name.clone()));
+                                    }
+                                    ui.add_space(4.0);
+                                    let (txt, bg, border, col) = if entry.enabled {
+                                        (
+                                            "Enabled",
+                                            Color32::from_rgb(16, 42, 34),
+                                            Color32::from_rgb(38, 120, 92),
+                                            theme::OK_GREEN,
+                                        )
+                                    } else {
+                                        (
+                                            "Disabled",
+                                            Color32::from_rgb(44, 35, 18),
+                                            Color32::from_rgb(122, 92, 36),
+                                            theme::WARN_AMBER,
+                                        )
+                                    };
+                                    theme::pill_frame(bg, border).show(ui, |ui| {
+                                        ui.label(RichText::new(txt).size(10.5).color(col));
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(format_file_size(entry.size_bytes))
+                                            .size(11.5)
+                                            .color(theme::TEXT_DIM),
+                                    );
+                                },
+                            );
+                        });
+                    });
+                }
+
+                if let Some(name) = toggle_name {
+                    match toggle_resource_pack_enabled(&game_dir, &name) {
+                        Ok(updated) => {
+                            self.mod_notice = Some((
+                                format!(
+                                    "{} {}",
+                                    if updated.enabled { "Enabled" } else { "Disabled" },
+                                    updated.file_name
+                                ),
+                                theme::ACCENT_CYAN,
+                            ));
+                            self.reload_installed_mods();
+                        }
+                        Err(e) => self.mod_notice = Some((e.to_string(), theme::ERR_RED)),
+                    }
+                }
+                if let Some((display_name, filename)) = uninstall_target {
+                    self.confirm_uninstall = Some(ConfirmUninstall {
+                        kind: ContentKind::ResourcePack,
+                        display_name,
+                        filename,
+                        game_dir,
+                        project_id: None,
+                    });
+                }
+            }
+            ModsSubTab::Browse => {
+                ui.horizontal(|ui| {
+                    let resp = theme::styled_text_edit(
+                        ui,
+                        &mut self.rp_search_query,
+                        &format!(
+                            "Search Modrinth resource packs for MC {}...",
+                            active.minecraft_version
+                        ),
+                        (ui.available_width() - 102.0).max(180.0),
+                    );
+                    if resp.changed() {
+                        self.rp_search_dirty = true;
+                        self.rp_search_last_input = Some(Instant::now());
+                        ctx.request_repaint_after(Duration::from_millis(SEARCH_DEBOUNCE_MS + 20));
+                    }
+                    let submit =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if theme::secondary_button(ui, "Search").clicked() || submit {
+                        self.rp_search_dirty = false;
+                        self.run_resource_pack_search(ctx.clone());
+                    }
+                });
+
+                if self.rp_search_loaded_for.is_none() && !self.rp_search_loading {
+                    self.run_resource_pack_search(ctx.clone());
+                } else if self.rp_search_dirty {
+                    if let Some(last) = self.rp_search_last_input {
+                        if last.elapsed() >= Duration::from_millis(SEARCH_DEBOUNCE_MS) {
+                            self.rp_search_dirty = false;
+                            self.run_resource_pack_search(ctx.clone());
+                        }
+                    }
+                }
+
+                if self.rp_search_loading {
+                    theme::card_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(format!(
+                                    "Querying Modrinth resource packs for MC {}...",
+                                    active.minecraft_version
+                                ))
+                                .color(theme::TEXT_MUTED),
+                            );
+                        });
+                    });
+                    return;
+                }
+
+                let mut retry = false;
+                if let Some(ref err) = self.rp_search_error {
+                    theme::danger_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("✖ Could not load resource packs: {err}"))
+                                    .size(12.0)
+                                    .color(theme::ERR_RED),
+                            );
+                            if theme::secondary_button(ui, "Retry").clicked() {
+                                retry = true;
+                            }
+                        });
+                    });
+                    if retry {
+                        self.run_resource_pack_search(ctx.clone());
+                    }
+                    return;
+                }
+
+                if self.rp_search_results.is_empty() {
+                    theme::card_frame().show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "No matching resource packs found on Modrinth for MC {}.",
+                                active.minecraft_version
+                            ))
+                            .color(theme::TEXT_MUTED),
+                        );
+                    });
+                    return;
+                }
+
+                let hits = self.rp_search_results.clone();
+                for hit in &hits {
+                    let title_token = hit.title.split_whitespace().next().unwrap_or("");
+                    let matching_file = self
+                        .installed_resource_packs
+                        .iter()
+                        .find(|p| {
+                            filename_matches_slug(&p.file_name, &hit.slug)
+                                || (!title_token.is_empty()
+                                    && filename_matches_slug(&p.file_name, title_token))
+                        })
+                        .map(|p| p.file_name.clone());
+                    let is_installing = self.installing_rp_slugs.contains(&hit.slug);
+
+                    if let Some(ref icon_url) = hit.icon_url {
+                        if !icon_url.trim().is_empty() {
+                            self.request_mod_icon(ctx.clone(), icon_url);
+                        }
+                    }
+                    let icon_tex = hit
+                        .icon_url
+                        .as_deref()
+                        .and_then(|u| self.mod_icons.get(u))
+                        .and_then(|opt| opt.clone());
+
+                    theme::card_frame()
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(ref tex) = icon_tex {
+                                    ui.add(
+                                        egui::Image::new(tex)
+                                            .fit_to_exact_size(egui::vec2(48.0, 48.0))
+                                            .corner_radius(egui::CornerRadius::same(
+                                                theme::RADIUS_CONTROL,
+                                            )),
+                                    );
+                                } else {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(48.0, 48.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect(
+                                        rect,
+                                        egui::CornerRadius::same(theme::RADIUS_CONTROL),
+                                        theme::BG_HOVER,
+                                        egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "▤",
+                                        egui::FontId::proportional(20.0),
+                                        theme::TEXT_DIM,
+                                    );
+                                }
+
+                                ui.add_space(4.0);
+
+                                ui.vertical(|ui| {
+                                    ui.set_max_width((ui.available_width() - 124.0).max(160.0));
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&hit.title)
+                                                .size(14.5)
+                                                .strong()
+                                                .color(theme::TEXT_BRIGHT),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("by {}", hit.author))
+                                                .size(11.5)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(&hit.description)
+                                            .size(12.0)
+                                            .color(theme::TEXT_INPUT),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} downloads",
+                                            format_downloads(hit.downloads)
+                                        ))
+                                        .size(11.0)
+                                        .color(theme::TEXT_MUTED),
+                                    );
+                                });
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if is_installing {
+                                            ui.spinner();
+                                        } else if let Some(ref installed_file) = matching_file {
+                                            if theme::uninstall_button(ui, "Uninstall", 96.0)
+                                                .clicked()
+                                            {
+                                                self.confirm_uninstall = Some(ConfirmUninstall {
+                                                    kind: ContentKind::ResourcePack,
+                                                    display_name: hit.title.clone(),
+                                                    filename: installed_file.clone(),
+                                                    game_dir: game_dir.clone(),
+                                                    project_id: Some(hit.project_id.clone()),
+                                                });
+                                            }
+                                        } else {
+                                            let btn = egui::Button::new(
+                                                RichText::new("Install")
+                                                    .strong()
+                                                    .color(Color32::from_rgb(10, 14, 20)),
+                                            )
+                                            .fill(theme::ACCENT_CYAN)
+                                            .min_size(egui::vec2(96.0, 32.0));
+                                            if ui.add(btn).clicked() {
+                                                self.install_resource_pack_from_browser(
+                                                    ctx.clone(),
+                                                    hit,
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+            }
+        }
+    }
+
+    fn render_uninstall_modal(&mut self, ctx: &egui::Context) {
+        let Some((kind, display_name, filename, game_dir)) = self
+            .confirm_uninstall
             .as_ref()
-            .map(|t| (t.display_name.clone(), t.file_name.clone(), t.game_dir.clone()))
+            .map(|t| (t.kind, t.display_name.clone(), t.filename.clone(), t.game_dir.clone()))
         else {
             return;
         };
@@ -3159,7 +3775,7 @@ impl LeptonApp {
         let mut confirm = false;
 
         egui::Window::new(
-            RichText::new("Uninstall Mod?")
+            RichText::new(format!("Uninstall {}?", kind.title()))
                 .size(15.0)
                 .strong()
                 .color(theme::TEXT_BRIGHT),
@@ -3169,7 +3785,7 @@ impl LeptonApp {
         .resizable(false)
         .frame(theme::modal_frame())
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .fixed_size(egui::vec2(400.0, 150.0))
+        .fixed_size(egui::vec2(420.0, 168.0))
         .show(ctx, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
@@ -3180,10 +3796,15 @@ impl LeptonApp {
                 .color(theme::TEXT_INPUT),
             );
             ui.label(
-                RichText::new(&file_name)
-                    .size(11.0)
-                    .monospace()
+                RichText::new("The cached file stays intact for other instances.")
+                    .size(11.5)
                     .color(theme::TEXT_MUTED),
+            );
+            ui.label(
+                RichText::new(&filename)
+                    .size(10.5)
+                    .monospace()
+                    .color(theme::TEXT_DIM),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -3197,7 +3818,12 @@ impl LeptonApp {
         });
 
         if confirm {
-            match delete_installed_mod(&game_dir, &file_name) {
+            let res = match kind {
+                ContentKind::Mod => delete_installed_mod(&game_dir, &filename),
+                ContentKind::Shader => delete_installed_shader(&game_dir, &filename),
+                ContentKind::ResourcePack => delete_installed_resource_pack(&game_dir, &filename),
+            };
+            match res {
                 Ok(()) => {
                     self.mod_notice = Some((
                         format!("Uninstalled {display_name}"),
@@ -3210,9 +3836,9 @@ impl LeptonApp {
                     self.mod_notice = Some((e.to_string(), theme::ERR_RED));
                 }
             }
-            self.confirm_uninstall_mod = None;
+            self.confirm_uninstall = None;
         } else if cancel || !keep_open {
-            self.confirm_uninstall_mod = None;
+            self.confirm_uninstall = None;
         }
     }
 }
@@ -3222,7 +3848,7 @@ impl eframe::App for LeptonApp {
         self.drain_events(ctx);
         self.render_sidebar(ctx);
         self.render_new_instance_modal(ctx);
-        self.render_uninstall_mod_modal(ctx);
+        self.render_uninstall_modal(ctx);
 
         // Subtle status bar along the bottom of the main workspace
         egui::TopBottomPanel::bottom("main_status_bar")
@@ -3259,6 +3885,7 @@ impl eframe::App for LeptonApp {
                     ActivePage::Instances => self.render_instances_page(ui, ctx),
                     ActivePage::Mods => self.render_mods_page(ui, ctx),
                     ActivePage::Shaders => self.render_shaders_page(ui, ctx),
+                    ActivePage::ResourcePacks => self.render_resource_packs_page(ui, ctx),
                     ActivePage::Settings => self.render_settings_page(ui, ctx),
                 });
             });

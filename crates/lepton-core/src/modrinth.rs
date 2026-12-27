@@ -225,6 +225,145 @@ impl ModrinthClient {
             .collect())
     }
 
+    /// Searches Modrinth resource packs (`project_type:resourcepack`) compatible with `mc_version`.
+    pub async fn search_resource_packs(
+        &self,
+        query: &str,
+        mc_version: &str,
+        limit: usize,
+    ) -> Result<Vec<ModSearchHit>> {
+        let facets = vec![
+            vec!["project_type:resourcepack".to_string()],
+            vec![format!("versions:{mc_version}")],
+        ];
+        let facets_json = serde_json::to_string(&facets)?;
+        let limit_str = limit.clamp(1, 50).to_string();
+        let index = if query.trim().is_empty() {
+            "downloads"
+        } else {
+            "relevance"
+        };
+
+        let resp = self
+            .http
+            .get(format!("{MODRINTH_API_BASE}/search"))
+            .query(&[
+                ("query", query.trim()),
+                ("facets", facets_json.as_str()),
+                ("limit", limit_str.as_str()),
+                ("index", index),
+            ])
+            .send()
+            .await
+            .map_err(|e| LeptonError::Http(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            return Err(LeptonError::Modrinth(format!(
+                "Modrinth resource pack search failed (HTTP {})",
+                resp.status()
+            )));
+        }
+
+        let body: SearchResponse = resp
+            .json()
+            .await
+            .map_err(|e| LeptonError::Http(e.to_string()))?;
+
+        Ok(body
+            .hits
+            .into_iter()
+            .map(|h| ModSearchHit {
+                project_id: h.project_id,
+                slug: h.slug,
+                title: h.title,
+                description: h.description,
+                author: h.author,
+                downloads: h.downloads,
+                categories: h.categories,
+                icon_url: h.icon_url,
+            })
+            .collect())
+    }
+
+    /// Downloads & SHA-verifies a resource pack `.zip` into the global cache and hard-links it
+    /// into `<game_dir>/resourcepacks/` (with copy fallback across filesystems).
+    pub async fn install_resource_pack(
+        &self,
+        paths: &LeptonPaths,
+        game_dir: &Path,
+        slug_or_id: &str,
+        title: &str,
+        mc_version: &str,
+    ) -> Result<ResolvedMod> {
+        let mut pack = self.resolve_shader(slug_or_id, title, mc_version).await?;
+        let url = pack
+            .download_url
+            .clone()
+            .ok_or_else(|| LeptonError::Modrinth(format!("Missing download URL for {slug_or_id}")))?;
+        let file_name = pack
+            .file_name
+            .clone()
+            .ok_or_else(|| LeptonError::Modrinth(format!("Missing filename for {slug_or_id}")))?;
+
+        let rp_dir = game_dir.join("resourcepacks");
+        fs::create_dir_all(&rp_dir)?;
+        let dest_path = rp_dir.join(&file_name);
+
+        let cache_key = pack
+            .sha512
+            .as_deref()
+            .map(|h| ("sha512", h))
+            .or_else(|| pack.sha1.as_deref().map(|h| ("sha1", h)));
+
+        if let Some((algo, hash)) = cache_key {
+            let cache_path = paths.cached_artifact_path(algo, hash);
+            let cache_valid = if cache_path.exists() {
+                fs::read(&cache_path).ok().is_some_and(|b| {
+                    verify_hashes(&b, pack.sha1.as_deref(), pack.sha512.as_deref(), &file_name)
+                        .is_ok()
+                })
+            } else {
+                false
+            };
+            if !cache_valid {
+                self.fetch_and_cache(&url, &cache_path, &pack, &file_name)
+                    .await?;
+            }
+            let hard_linked = install_from_cache_or_copy(&cache_path, &dest_path)?;
+            pack.status = ModStatus::Verified;
+            pack.enabled = true;
+            pack.message = Some(if hard_linked {
+                "Verified & hard-linked from cache".to_string()
+            } else {
+                "Verified & copied from cache".to_string()
+            });
+        } else {
+            let resp = self
+                .http
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| LeptonError::Http(e.to_string()))?;
+            if !resp.status().is_success() {
+                return Err(LeptonError::Modrinth(format!(
+                    "Resource pack download failed ({}) for {slug_or_id}",
+                    resp.status()
+                )));
+            }
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| LeptonError::Http(e.to_string()))?
+                .to_vec();
+            fs::write(&dest_path, &bytes)?;
+            pack.status = ModStatus::Verified;
+            pack.enabled = true;
+            pack.message = Some("Installed".to_string());
+        }
+
+        Ok(pack)
+    }
+
     /// Searches Modrinth shaderpacks (`project_type:shader`) compatible with `mc_version`.
     pub async fn search_shaders(
         &self,
@@ -1084,6 +1223,87 @@ pub fn delete_installed_shader(game_dir: &Path, file_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Lists all `.zip` and `.zip.disabled` resource packs inside `<game_dir>/resourcepacks`.
+pub fn list_installed_resource_packs(game_dir: &Path) -> Result<Vec<InstalledModEntry>> {
+    let dir = game_dir.join("resourcepacks");
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let enabled = if name.ends_with(".zip") {
+            true
+        } else if name.ends_with(".zip.disabled") {
+            false
+        } else {
+            continue;
+        };
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        entries.push(InstalledModEntry {
+            file_name: name.to_string(),
+            enabled,
+            size_bytes,
+            path: path.display().to_string(),
+        });
+    }
+
+    entries.sort_by_key(|a| a.file_name.to_ascii_lowercase());
+    Ok(entries)
+}
+
+/// Toggles a resource pack between enabled (`.zip`) and disabled (`.zip.disabled`).
+pub fn toggle_resource_pack_enabled(
+    game_dir: &Path,
+    file_name: &str,
+) -> Result<InstalledModEntry> {
+    let dir = game_dir.join("resourcepacks");
+    let src = dir.join(file_name);
+    if !src.exists() {
+        return Err(LeptonError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Resource pack not found: {file_name}"),
+        )));
+    }
+
+    let (new_name, new_enabled) = if let Some(base) = file_name.strip_suffix(".disabled") {
+        (base.to_string(), true)
+    } else if file_name.ends_with(".zip") {
+        (format!("{file_name}.disabled"), false)
+    } else {
+        return Err(LeptonError::Modrinth(format!(
+            "Unsupported resource pack filename for toggle: {file_name}"
+        )));
+    };
+
+    let dst = dir.join(&new_name);
+    fs::rename(&src, &dst)?;
+    let size_bytes = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+    Ok(InstalledModEntry {
+        file_name: new_name,
+        enabled: new_enabled,
+        size_bytes,
+        path: dst.display().to_string(),
+    })
+}
+
+/// Removes a resource pack `.zip` (or `.zip.disabled`) from `<game_dir>/resourcepacks`.
+pub fn delete_installed_resource_pack(game_dir: &Path, file_name: &str) -> Result<()> {
+    let target = game_dir.join("resourcepacks").join(file_name);
+    if target.exists() {
+        fs::remove_file(target)?;
+    }
+    Ok(())
+}
+
 /// Parses a mod JAR filename into a clean display name and optional version string.
 ///
 /// Examples:
@@ -1335,6 +1555,37 @@ mod tests {
 
         delete_installed_shader(&game_dir, "complementary.zip").unwrap();
         assert!(list_installed_shaders(&game_dir).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resource_pack_hardlink_install_and_zip_disabled_toggle_roundtrip() {
+        let root = unique_temp_dir("resourcepack-toggle");
+        let cache_file = root.join("cache").join("faithful.zip");
+        LeptonPaths::ensure_parent(&cache_file).unwrap();
+        fs::write(&cache_file, b"fake-resourcepack-zip").unwrap();
+
+        let game_dir = root.join("instance").join(".minecraft");
+        let dest = game_dir.join("resourcepacks").join("faithful.zip");
+        let _hard_linked = install_from_cache_or_copy(&cache_file, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"fake-resourcepack-zip");
+
+        let list = list_installed_resource_packs(&game_dir).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].enabled);
+
+        let disabled = toggle_resource_pack_enabled(&game_dir, "faithful.zip").unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.file_name, "faithful.zip.disabled");
+
+        let reenabled =
+            toggle_resource_pack_enabled(&game_dir, "faithful.zip.disabled").unwrap();
+        assert!(reenabled.enabled);
+        assert_eq!(reenabled.file_name, "faithful.zip");
+
+        delete_installed_resource_pack(&game_dir, "faithful.zip").unwrap();
+        assert!(list_installed_resource_packs(&game_dir).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

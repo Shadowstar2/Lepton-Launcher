@@ -24,8 +24,6 @@ pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(139, 92, 246);  // #8B5CF6
 pub const OK_GREEN: Color32 = Color32::from_rgb(52, 211, 153);
 pub const WARN_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
 pub const ERR_RED: Color32 = Color32::from_rgb(248, 113, 113);
-pub const ERR_RED_HOVER_BG: Color32 = Color32::from_rgb(58, 26, 30);
-pub const ERR_RED_HOVER_BORDER: Color32 = Color32::from_rgb(185, 72, 78);
 pub const DANGER_BG: Color32 = Color32::from_rgb(40, 22, 26);
 pub const DANGER_BORDER: Color32 = Color32::from_rgb(127, 49, 58);
 
@@ -415,41 +413,6 @@ pub fn ram_slider(
         );
     }
 
-    response
-}
-
-/// Ghost button with muted red tint on hover only (never a bright white box).
-pub fn ghost_danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let desired = egui::vec2(66.0_f32, 26.0_f32);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
-    if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        let bg = if hovered {
-            ERR_RED_HOVER_BG
-        } else {
-            Color32::TRANSPARENT
-        };
-        let border = if hovered {
-            ERR_RED_HOVER_BORDER
-        } else {
-            BORDER_SUBTLE
-        };
-        let text_col = if hovered { ERR_RED } else { TEXT_MUTED };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(6),
-            bg,
-            Stroke::new(1.0_f32, border),
-            egui::StrokeKind::Inside,
-        );
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(11.5),
-            text_col,
-        );
-    }
     response
 }
 
