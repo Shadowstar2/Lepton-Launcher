@@ -40,16 +40,16 @@ pub fn apply_modern_theme(ctx: &egui::Context) {
     visuals.faint_bg_color = BG_HOVER;
     visuals.extreme_bg_color = BG_INPUT;
     visuals.code_bg_color = BG_INPUT;
-    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.override_text_color = Some(TEXT_INPUT);
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.window_corner_radius = CornerRadius::same(RADIUS_CARD);
     visuals.menu_corner_radius = CornerRadius::same(RADIUS_CONTROL);
 
-    // Non-interactive surfaces (frames, separators, labels) — subtle dark border, never white.
+    // Non-interactive surfaces (frames, separators, labels) — subtle dark border, crisp light text.
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_BRIGHT);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(RADIUS_CARD);
 
     // Inactive buttons / inputs / checkboxes — dark #1E222B, subtle #2E3440 border.

@@ -1,6 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+
+const MAX_CACHED_MOD_ICONS: usize = 64;
+const MOD_ICON_SIZE: u32 = 48;
 
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions, ViewportCommand};
 use lepton_abi::{
@@ -52,6 +55,13 @@ enum WorkerEvent {
     ManifestFailed(String),
     SearchResults(Vec<ModSearchHit>),
     SearchFailed(String),
+    ModIconLoaded {
+        url: String,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    ModIconFailed(String),
     ModInstalled {
         slug: String,
         message: String,
@@ -133,6 +143,9 @@ pub struct LeptonApp {
     mod_search_loaded_for: Option<String>,
     focus_mod_search: bool,
     installing_slugs: HashSet<String>,
+    mod_icons: HashMap<String, Option<TextureHandle>>,
+    mod_icon_order: VecDeque<String>,
+    mod_icons_pending: HashSet<String>,
     mod_notice: Option<(String, Color32)>,
 
     // Async messaging
@@ -232,6 +245,9 @@ impl LeptonApp {
             mod_search_loaded_for: None,
             focus_mod_search: false,
             installing_slugs: HashSet::new(),
+            mod_icons: HashMap::new(),
+            mod_icon_order: VecDeque::new(),
+            mod_icons_pending: HashSet::new(),
             mod_notice: None,
             tx,
             rx,
@@ -322,6 +338,28 @@ impl LeptonApp {
                     self.mod_search_loading = false;
                     self.mod_search_error = Some(err);
                 }
+                WorkerEvent::ModIconLoaded {
+                    url,
+                    rgba,
+                    width,
+                    height,
+                } => {
+                    self.mod_icons_pending.remove(&url);
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                        [width as usize, height as usize],
+                        &rgba,
+                    );
+                    let tex = ctx.load_texture(
+                        format!("mod_icon_{url}"),
+                        color_image,
+                        TextureOptions::LINEAR,
+                    );
+                    self.cache_mod_icon(url, Some(tex));
+                }
+                WorkerEvent::ModIconFailed(url) => {
+                    self.mod_icons_pending.remove(&url);
+                    self.cache_mod_icon(url, None);
+                }
                 WorkerEvent::ModInstalled { slug, message } => {
                     self.installing_slugs.remove(&slug);
                     self.reload_installed_mods();
@@ -386,6 +424,70 @@ impl LeptonApp {
                 }
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::ManifestFailed(e.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn cache_mod_icon(&mut self, url: String, tex: Option<TextureHandle>) {
+        if !self.mod_icons.contains_key(&url) {
+            if self.mod_icon_order.len() >= MAX_CACHED_MOD_ICONS {
+                if let Some(evicted) = self.mod_icon_order.pop_front() {
+                    self.mod_icons.remove(&evicted);
+                }
+            }
+            self.mod_icon_order.push_back(url.clone());
+        }
+        self.mod_icons.insert(url, tex);
+    }
+
+    fn request_mod_icon(&mut self, ctx: egui::Context, url: &str) {
+        if self.mod_icons.contains_key(url) || self.mod_icons_pending.contains(url) {
+            return;
+        }
+        self.mod_icons_pending.insert(url.to_string());
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        let url_owned = url.to_string();
+
+        self.rt.spawn(async move {
+            let result = async {
+                let resp = http.get(&url_owned).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let bytes = resp.bytes().await.ok()?;
+                // Decode PNG/JPEG/WebP and resize to 48x48 on the worker thread to keep RAM tiny.
+                let decoded = tokio::task::spawn_blocking(move || {
+                    let img = image::load_from_memory(&bytes).ok()?;
+                    let thumb = img
+                        .resize_exact(
+                            MOD_ICON_SIZE,
+                            MOD_ICON_SIZE,
+                            image::imageops::FilterType::Triangle,
+                        )
+                        .into_rgba8();
+                    let (w, h) = thumb.dimensions();
+                    Some((thumb.into_raw(), w, h))
+                })
+                .await
+                .ok()??;
+                Some(decoded)
+            }
+            .await;
+
+            match result {
+                Some((rgba, width, height)) => {
+                    let _ = tx.send(WorkerEvent::ModIconLoaded {
+                        url: url_owned,
+                        rgba,
+                        width,
+                        height,
+                    });
+                }
+                None => {
+                    let _ = tx.send(WorkerEvent::ModIconFailed(url_owned));
                 }
             }
             ctx.request_repaint();
@@ -900,7 +1002,12 @@ impl LeptonApp {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.heading("Instances");
+                ui.heading(
+                    RichText::new("Instances")
+                        .size(22.0)
+                        .strong()
+                        .color(theme::TEXT_BRIGHT),
+                );
                 ui.label(
                     RichText::new(format!("{} installed · Select an instance to play or manage mods", self.instances.len()))
                         .size(12.0)
@@ -1363,7 +1470,12 @@ impl LeptonApp {
 
         // Top header with instance selector
         ui.horizontal(|ui| {
-            ui.heading("Mods");
+            ui.heading(
+                RichText::new("Mods")
+                    .size(22.0)
+                    .strong()
+                    .color(theme::TEXT_BRIGHT),
+            );
             ui.add_space(12.0);
             let mut switch_to = None;
             egui::ComboBox::from_id_salt("mods_instance_picker")
@@ -1744,29 +1856,76 @@ impl LeptonApp {
             let already_installed = installed_lower.iter().any(|f| f.contains(&slug_lower));
             let is_installing = self.installing_slugs.contains(&hit.slug);
 
+            // Kick off lazy background icon fetch for visible search hits with an icon_url.
+            if let Some(ref icon_url) = hit.icon_url {
+                if !icon_url.trim().is_empty() {
+                    self.request_mod_icon(ctx.clone(), icon_url);
+                }
+            }
+            let icon_tex = hit
+                .icon_url
+                .as_deref()
+                .and_then(|u| self.mod_icons.get(u))
+                .and_then(|opt| opt.clone());
+
             theme::card_frame()
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        // Left rounded 48x48 Modrinth icon (or sleek dark placeholder while loading/missing).
+                        if let Some(ref tex) = icon_tex {
+                            ui.add(
+                                egui::Image::new(tex)
+                                    .fit_to_exact_size(egui::vec2(48.0, 48.0))
+                                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL)),
+                            );
+                        } else {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(48.0, 48.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect(
+                                rect,
+                                egui::CornerRadius::same(theme::RADIUS_CONTROL),
+                                theme::BG_HOVER,
+                                egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "◈",
+                                egui::FontId::proportional(20.0),
+                                theme::TEXT_DIM,
+                            );
+                        }
+
+                        ui.add_space(4.0);
+
                         ui.vertical(|ui| {
-                            ui.set_max_width(ui.available_width() - 120.0);
+                            ui.set_max_width((ui.available_width() - 124.0).max(160.0));
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&hit.title).size(14.5).strong());
+                                ui.label(
+                                    RichText::new(&hit.title)
+                                        .size(14.5)
+                                        .strong()
+                                        .color(theme::TEXT_BRIGHT),
+                                );
                                 ui.label(
                                     RichText::new(format!("by {}", hit.author))
                                         .size(11.5)
-                                        .color(theme::TEXT_DIM),
+                                        .color(theme::TEXT_MUTED),
                                 );
                             });
                             ui.label(
                                 RichText::new(&hit.description)
                                     .size(12.0)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::TEXT_INPUT),
                             );
                             ui.label(
                                 RichText::new(format!("{} downloads", format_downloads(hit.downloads)))
                                     .size(11.0)
-                                    .color(theme::TEXT_DIM),
+                                    .color(theme::TEXT_MUTED),
                             );
                         });
 
@@ -1801,7 +1960,12 @@ impl LeptonApp {
     }
 
     fn render_settings_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("Settings");
+        ui.heading(
+            RichText::new("Settings")
+                .size(22.0)
+                .strong()
+                .color(theme::TEXT_BRIGHT),
+        );
 
         // Auth & Microsoft Device Code panel
         theme::card_frame().show(ui, |ui| {
