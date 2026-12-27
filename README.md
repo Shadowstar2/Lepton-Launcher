@@ -1,0 +1,60 @@
+# Lepton Launcher
+
+Ultra-lightweight, cross-platform (Windows & macOS, with Linux compatibility) **Minecraft Java Edition Fabric** launcher written in pure Rust.
+
+Repository: <https://github.com/Shadowstar2/Lepton-Launcher.git>
+
+## Engineering Philosophy
+
+- **Strict Memory Budget:** Designed for **< 1 GB total resident RAM** for the launcher + game stack on low-end hardware.
+- **Zero-Overhead Exit:** When launching Minecraft, `lepton-launcher` (the GUI) hands off supervision to `lepton-daemon` (headless watcher, target **< 5 MB RSS**) and **exits completely**.
+- **Vanilla Parity:** Preserves vanilla gameplay and visuals while automatically resolving and hash-verifying curated Fabric performance mods from Modrinth.
+- **Pure Rust UI:** Built with `egui` (`eframe` over `glow`) — dark mode by default, zero WebView2/Chromium/Electron overhead.
+
+## Workspace Layout
+
+| Crate | Purpose |
+| --- | --- |
+| `crates/lepton-abi` | Shared types, configuration defaults, error enums, version manifests, and Java FFM companion bridge definitions. |
+| `crates/lepton-ipc` | Lightweight newline-delimited JSON IPC protocol between `lepton-launcher` and `lepton-daemon`. |
+| `crates/lepton-core` | Microsoft OAuth 2.0 (Device Code + PKCE helpers) → Xbox Live → XSTS → Minecraft Services auth chain, offline/dev session generator, Mojang/Fabric resolvers, Modrinth curated mod stack installer with SHA-1/SHA-512 verification & global cache, and JVM argument builder with validation. |
+| `crates/lepton-daemon` | Minimal headless PID & crash watcher process (no async runtime, no HTTP stack, no GUI). |
+| `crates/lepton-launcher` | Dark-mode `egui`/`eframe` desktop launcher UI with Home/Play, Settings + guardrailed Danger Zone, and bottom-corner Developer Mode toggle. |
+
+## Authentication
+
+- **Public Client ID (Azure Entra ID):** `1ddd72bd-4e17-44cc-b5e2-c7e4a56c70e6` (no client secret).
+- Override at runtime via the `LEPTON_MSA_CLIENT_ID` environment variable.
+- Redirect URI: `http://localhost`.
+- While Mojang AppID allowlist approval is pending (`HTTP 403` from `login_with_xbox`), the launcher surfaces a clear non-crashing notice.
+- Use the subtle **Developer Mode** toggle in the bottom-right corner to generate a local offline session (custom username + deterministic UUID v3) for testing launches.
+
+## Curated Modrinth Optimization Stack
+
+Automatically resolved and SHA-verified for the selected Minecraft version + Fabric loader:
+
+- `sodium` — rendering optimization
+- `lithium` — server/physics tick optimization
+- `ferrite-core` — memory footprint reduction
+- `modernfix` — RAM & load-time optimizations
+- `immediatelyfast` — UI / immediate-mode rendering optimization
+- `entityculling` — hidden entity rendering culling
+
+## Building & Checking
+
+```bash
+cargo check --workspace
+cargo test --workspace
+cargo build --release --workspace
+```
+
+> **Note:** On release builds, `lepton-launcher` looks for `lepton-daemon` next to its own executable (or in `PATH`).
+
+## Versioning & Commits
+
+- Workspace version: `1.0.0` (first release tag: `v1.0.0`).
+- Commit history follows [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `chore:`, `refactor:`, `docs:`).
+
+## License
+
+MIT

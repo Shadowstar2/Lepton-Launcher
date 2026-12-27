@@ -1,0 +1,22 @@
+[package]
+name = "lepton-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "lepton-launcher"
+path = "src/main.rs"
+
+[dependencies]
+lepton-abi.workspace = true
+lepton-ipc.workspace = true
+lepton-core.workspace = true
+eframe.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+open.workspace = true
+uuid.workspace = true

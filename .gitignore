@@ -1,0 +1,18 @@
+# Build artifacts
+/target
+**/*.rs.bk
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local secrets & runtime data
+.env
+.env.*
+*.log
+*.dpapi
+*.key
+lepton-data/
+crash-reports/

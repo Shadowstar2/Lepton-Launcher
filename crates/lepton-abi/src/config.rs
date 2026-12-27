@@ -1,0 +1,81 @@
+use serde::{Deserialize, Serialize};
+
+/// Default Azure Entra ID public client ID for Lepton Launcher (no client secret).
+pub const DEFAULT_MSA_CLIENT_ID: &str = "1ddd72bd-4e17-44cc-b5e2-c7e4a56c70e6";
+
+/// Registered public client redirect URI for optional loopback PKCE flow.
+pub const MSA_REDIRECT_URI: &str = "http://localhost";
+
+/// Environment variable that overrides the default Microsoft OAuth client ID.
+pub const ENV_MSA_CLIENT_ID: &str = "LEPTON_MSA_CLIENT_ID";
+
+/// OAuth 2.0 scopes required for Xbox Live / Minecraft authentication.
+pub const MSA_OAUTH_SCOPES: &str = "XboxLive.signin offline_access";
+
+/// Target combined resident memory budget (launcher + game stack) in megabytes.
+pub const TOTAL_MEMORY_BUDGET_MB: u64 = 1024;
+
+/// Target maximum resident memory for the headless daemon in megabytes.
+pub const DAEMON_MEMORY_BUDGET_MB: u64 = 5;
+
+/// Default Minecraft version selected for new Fabric instances.
+pub const DEFAULT_MC_VERSION: &str = "1.21.4";
+
+/// Curated Fabric optimization mod slugs resolved from Modrinth.
+pub const CURATED_OPTIMIZATION_MOD_SLUGS: &[(&str, &str)] = &[
+    ("sodium", "Rendering pipeline optimization"),
+    ("lithium", "Game logic, physics & tick optimization"),
+    ("ferrite-core", "Memory usage reduction"),
+    ("modernfix", "RAM & load-time optimizations"),
+    ("immediatelyfast", "UI & immediate-mode rendering optimization"),
+    ("entityculling", "Hidden entity rendering culling"),
+];
+
+/// Resolves the active Microsoft OAuth client ID from `LEPTON_MSA_CLIENT_ID`
+/// or falls back to `DEFAULT_MSA_CLIENT_ID`.
+pub fn resolve_msa_client_id() -> String {
+    std::env::var(ENV_MSA_CLIENT_ID)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_MSA_CLIENT_ID.to_string())
+}
+
+/// Top-level launcher configuration persisted to disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LauncherConfig {
+    pub default_mc_version: String,
+    pub developer_mode: bool,
+    pub developer_username: String,
+    pub danger_zone: DangerZoneConfig,
+    pub close_on_launch: bool,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        Self {
+            default_mc_version: DEFAULT_MC_VERSION.to_string(),
+            developer_mode: false,
+            developer_username: "LeptonDev".to_string(),
+            danger_zone: DangerZoneConfig::default(),
+            close_on_launch: true,
+        }
+    }
+}
+
+/// Advanced JVM & RAM overrides hidden behind the guardrailed Danger Zone.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DangerZoneConfig {
+    /// Whether the user has explicitly acknowledged the Danger Zone warning.
+    pub acknowledged: bool,
+    /// Optional explicit max heap override in MB (`-Xmx`).
+    pub max_heap_mb_override: Option<u64>,
+    /// Optional explicit min heap override in MB (`-Xms`).
+    pub min_heap_mb_override: Option<u64>,
+    /// Additional/custom JVM flags entered by the user (space-separated).
+    pub custom_jvm_flags: String,
+    /// When true, omits Lepton's curated GC/safety JVM flags.
+    pub disable_safety_flags: bool,
+    /// Optional custom path to a `java` executable.
+    pub custom_java_path: String,
+}
