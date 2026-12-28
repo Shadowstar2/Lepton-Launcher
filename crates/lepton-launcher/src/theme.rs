@@ -171,6 +171,67 @@ pub fn loader_badge_colors(loader: ModLoader) -> (Color32, Color32, Color32) {
     }
 }
 
+/// Applies a pointing-hand hover cursor to an interactive widget response.
+pub fn clickable_cursor(resp: egui::Response) -> egui::Response {
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// High-contrast navigation back button with a crisp painted vector left arrow
+/// (`#1F2430` fill, `#2A3242` hover, `#3A4252` border, `#E5E7EB` text).
+pub fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let font = FontId::proportional(13.0);
+    let text_galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::from_rgb(0xE5, 0xE7, 0xEB));
+    let arrow_w = 14.0_f32;
+    let pad_x = 14.0_f32;
+    let gap = 7.0_f32;
+    let desired = egui::vec2(pad_x + arrow_w + gap + text_galley.size().x + pad_x, 34.0_f32);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let bg = if hovered {
+            Color32::from_rgb(0x2A, 0x32, 0x42)
+        } else {
+            Color32::from_rgb(0x1F, 0x24, 0x30)
+        };
+        let border = if hovered {
+            Color32::from_rgb(0x4B, 0x55, 0x63)
+        } else {
+            Color32::from_rgb(0x3A, 0x42, 0x52)
+        };
+        let fg = Color32::from_rgb(0xE5, 0xE7, 0xEB);
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(RADIUS_CONTROL),
+            bg,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+
+        // Crisp vector left arrow (no font glyph dependency / tofu boxes).
+        let cy = rect.center().y;
+        let left_x = rect.left() + pad_x + 1.0;
+        let right_x = left_x + arrow_w - 2.0;
+        let arrow_stroke = Stroke::new(1.6_f32, fg);
+        ui.painter()
+            .line_segment([egui::pos2(right_x, cy), egui::pos2(left_x, cy)], arrow_stroke);
+        ui.painter().line_segment(
+            [egui::pos2(left_x + 4.5, cy - 4.0), egui::pos2(left_x, cy)],
+            arrow_stroke,
+        );
+        ui.painter().line_segment(
+            [egui::pos2(left_x + 4.5, cy + 4.0), egui::pos2(left_x, cy)],
+            arrow_stroke,
+        );
+
+        let text_pos = egui::pos2(
+            rect.left() + pad_x + arrow_w + gap,
+            cy - text_galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, text_galley, fg);
+    }
+    clickable_cursor(response)
+}
+
 /// Sleek dark/cyan pill toggle switch (replaces default bright-white square checkboxes).
 pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, accent: Color32) -> egui::Response {
     let desired_size = egui::vec2(34.0_f32, 18.0_f32);
@@ -207,7 +268,7 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, accent: Color32) -> egui:
         ui.painter().circle_filled(center, radius - 3.0_f32, knob_color);
     }
 
-    response
+    clickable_cursor(response)
 }
 
 /// Subtle dark secondary button (`#1E222B`, hover `#2A303D`, `#2E3440` border, `#E2E8F0` text).
@@ -217,7 +278,7 @@ pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         .stroke(Stroke::new(1.0_f32, BORDER_BUTTON))
         .corner_radius(CornerRadius::same(RADIUS_CONTROL))
         .min_size(egui::vec2(0.0_f32, 30.0_f32));
-    ui.add(btn)
+    clickable_cursor(ui.add(btn))
 }
 
 /// Crisp dark selectable pill button for modal presets and loader toggles.
@@ -234,7 +295,7 @@ pub fn pill_select_button(ui: &mut egui::Ui, selected: bool, label: &str) -> egu
         .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(RADIUS_CONTROL))
         .min_size(egui::vec2(0.0_f32, 28.0_f32));
-    ui.add(btn)
+    clickable_cursor(ui.add(btn))
 }
 
 /// Sleek dark outlined action button (`#1A2230` fill, cyan border brightening on hover, `#F1F5F9` text).
@@ -268,7 +329,7 @@ pub fn outline_accent_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui
             TEXT_INPUT,
         );
     }
-    response
+    clickable_cursor(response)
 }
 
 /// Interactive `Uninstall` button (`#1E222B` fill, `#2E3440` border, red `#EF4444` / `#3B1D22` hover tint).
@@ -307,7 +368,7 @@ pub fn uninstall_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Res
             text_col,
         );
     }
-    response
+    clickable_cursor(response)
 }
 
 /// Destructive modal confirmation button (`#3B1D22` fill, `#EF4444` border/text).
@@ -336,7 +397,7 @@ pub fn destructive_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui::R
             Color32::from_rgb(254, 226, 226),
         );
     }
-    response
+    clickable_cursor(response)
 }
 
 /// High-visibility custom RAM slider (`#334155` rail, `#38BDF8` filled progress bar, `#F1F5F9` / `#38BDF8` knob).

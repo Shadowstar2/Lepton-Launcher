@@ -1655,8 +1655,7 @@ impl LeptonApp {
             .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68)))
             .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
             .min_size(min_size);
-            if ui
-                .add(btn)
+            if theme::clickable_cursor(ui.add(btn))
                 .on_hover_text("Abort the active launch")
                 .clicked()
             {
@@ -1675,8 +1674,7 @@ impl LeptonApp {
             .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68)))
             .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
             .min_size(min_size);
-            if ui
-                .add(btn)
+            if theme::clickable_cursor(ui.add(btn))
                 .on_hover_text(format!("Running (PID {pid}) — click to stop"))
                 .clicked()
             {
@@ -1702,7 +1700,11 @@ impl LeptonApp {
         })
         .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
         .min_size(min_size);
-        let resp = ui.add_enabled(play_enabled, play_btn);
+        let resp = if play_enabled {
+            theme::clickable_cursor(ui.add_enabled(true, play_btn))
+        } else {
+            ui.add_enabled(false, play_btn)
+        };
         if resp
             .on_disabled_hover_text("Another launch or task is currently in progress.")
             .clicked()
@@ -1935,7 +1937,7 @@ impl LeptonApp {
                     .stroke(stroke)
                     .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
                     .min_size(egui::vec2(ui.available_width(), 36.0));
-                    if ui.add(btn).clicked() {
+                    if theme::clickable_cursor(ui.add(btn)).clicked() {
                         self.active_page = page;
                         if page == ActivePage::Instances {
                             self.managing_instance_id = None;
@@ -2396,7 +2398,7 @@ impl LeptonApp {
 
         // Top navigation bar
         ui.horizontal(|ui| {
-            if theme::secondary_button(ui, "← Back to Instances").clicked() {
+            if theme::back_button(ui, "Back to Instances").clicked() {
                 self.managing_instance_id = None;
                 return;
             }
@@ -2564,17 +2566,17 @@ impl LeptonApp {
         ui.add_space(6.0);
 
         // Installed Mods section scoped to this instance
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("Installed Mods ({})", self.installed_mods.len()))
-                    .size(15.0)
-                    .strong()
-                    .color(theme::TEXT_BRIGHT),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let header_w = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(header_w, 34.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.add_space(2.0);
                 if theme::secondary_button(ui, "Refresh").clicked() {
                     self.reload_installed_mods();
                 }
+                ui.add_space(6.0);
+                let can_add = inst.loader != ModLoader::Vanilla;
                 let add_btn = egui::Button::new(
                     RichText::new("+ Add Mods")
                         .size(12.5)
@@ -2584,8 +2586,12 @@ impl LeptonApp {
                 .fill(theme::ACCENT_CYAN)
                 .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
                 .min_size(egui::vec2(104.0, 30.0));
-                if ui
-                    .add_enabled(inst.loader != ModLoader::Vanilla, add_btn)
+                let add_resp = if can_add {
+                    theme::clickable_cursor(ui.add_enabled(true, add_btn))
+                } else {
+                    ui.add_enabled(false, add_btn)
+                };
+                if add_resp
                     .on_disabled_hover_text("Vanilla instances do not load Fabric mods.")
                     .clicked()
                 {
@@ -2601,8 +2607,22 @@ impl LeptonApp {
                         self.run_mod_search(ctx.clone());
                     }
                 }
-            });
-        });
+
+                let left_w = ui.available_width().max(80.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, 34.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new(format!("Installed Mods ({})", self.installed_mods.len()))
+                                .size(15.0)
+                                .strong()
+                                .color(theme::TEXT_BRIGHT),
+                        );
+                    },
+                );
+            },
+        );
 
         if let Some((ref notice, color)) = self.mod_notice {
             ui.label(RichText::new(notice).size(12.0).color(color));
