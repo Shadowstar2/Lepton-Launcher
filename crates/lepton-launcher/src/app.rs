@@ -199,6 +199,9 @@ pub struct LeptonApp {
     mods_tab: ModsSubTab,
     instance_filter: String,
     confirm_delete_id: Option<String>,
+    managing_instance_id: Option<String>,
+    manage_name_draft: String,
+    confirm_delete_instance: Option<(String, String)>,
     new_instance: NewInstanceDraft,
 
     // Version manifest cache
@@ -376,6 +379,9 @@ impl LeptonApp {
             mods_tab: ModsSubTab::Installed,
             instance_filter: String::new(),
             confirm_delete_id: None,
+            managing_instance_id: None,
+            manage_name_draft: String::new(),
+            confirm_delete_instance: None,
             new_instance: NewInstanceDraft::default(),
             manifest_versions: Vec::new(),
             manifest_loading: false,
@@ -1688,6 +1694,9 @@ impl LeptonApp {
                     .min_size(egui::vec2(ui.available_width(), 36.0));
                     if ui.add(btn).clicked() {
                         self.active_page = page;
+                        if page == ActivePage::Instances {
+                            self.managing_instance_id = None;
+                        }
                         if matches!(
                             page,
                             ActivePage::Mods | ActivePage::Shaders | ActivePage::ResourcePacks
@@ -1839,6 +1848,14 @@ impl LeptonApp {
     }
 
     fn render_instances_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if let Some(managing_id) = self.managing_instance_id.clone() {
+            if self.instances.iter().any(|i| i.id == managing_id) {
+                self.render_manage_instance_page(ui, ctx, &managing_id);
+                return;
+            }
+            self.managing_instance_id = None;
+        }
+
         let busy = self.busy_label.is_some();
 
         // Top action bar
@@ -2084,8 +2101,17 @@ impl LeptonApp {
             self.trigger_launch_instance(ctx.clone(), id);
         }
         if let Some(id) = manage_id {
-            self.select_instance(id);
-            self.active_page = ActivePage::Mods;
+            if let Some(name) = self
+                .instances
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| i.name.clone())
+            {
+                self.manage_name_draft = name;
+            }
+            self.select_instance(id.clone());
+            self.managing_instance_id = Some(id);
+            self.mod_notice = None;
         }
         if let Some(id) = delete_confirmed_id {
             let _ = delete_instance(&self.paths, &id);
@@ -2097,6 +2123,246 @@ impl LeptonApp {
                 }
             }
             self.status_line = format!("Deleted instance '{id}'");
+        }
+    }
+
+    fn render_manage_instance_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        instance_id: &str,
+    ) {
+        let Some(inst) = self.instances.iter().find(|i| i.id == instance_id).cloned() else {
+            self.managing_instance_id = None;
+            return;
+        };
+        let busy = self.busy_label.is_some();
+
+        // Top navigation bar
+        ui.horizontal(|ui| {
+            if theme::secondary_button(ui, "← Back to Instances").clicked() {
+                self.managing_instance_id = None;
+                return;
+            }
+        });
+        if self.managing_instance_id.is_none() {
+            return;
+        }
+
+        ui.add_space(4.0);
+
+        // Header card: icon, editable name, read-only version/loader badges, Play button
+        let mut save_name_now = false;
+        let mut launch_now = false;
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                // Instance icon (48×48)
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                ui.painter().rect(
+                    icon_rect,
+                    egui::CornerRadius::same(10),
+                    Color32::from_rgb(20, 26, 36),
+                    egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                    egui::StrokeKind::Inside,
+                );
+                let img_rect = icon_rect.shrink(6.0);
+                if inst.icon.as_deref() == Some("grass") {
+                    ui.put(
+                        img_rect,
+                        egui::Image::new(&self.grass_icon_texture)
+                            .fit_to_exact_size(egui::vec2(36.0, 36.0))
+                            .corner_radius(egui::CornerRadius::same(5)),
+                    );
+                } else if let Some(ref tex) = self.logo_texture {
+                    ui.put(
+                        img_rect,
+                        egui::Image::new(tex)
+                            .fit_to_exact_size(egui::vec2(36.0, 36.0))
+                            .corner_radius(egui::CornerRadius::same(5)),
+                    );
+                }
+
+                ui.add_space(8.0);
+
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let name_w = (ui.available_width() - 220.0).clamp(160.0, 340.0);
+                        let resp = theme::styled_text_edit(
+                            ui,
+                            &mut self.manage_name_draft,
+                            "Instance name",
+                            name_w,
+                        );
+                        let enter = resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if theme::secondary_button(ui, "Save").clicked()
+                            || enter
+                            || resp.lost_focus()
+                        {
+                            save_name_now = true;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        // Read-only MC version & loader badges
+                        theme::pill_frame(Color32::from_rgb(26, 30, 39), theme::BORDER_SUBTLE)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&inst.minecraft_version)
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                            });
+                        let (bg, border, fg) = theme::loader_badge_colors(inst.loader);
+                        theme::pill_frame(bg, border).show(ui, |ui| {
+                            ui.label(
+                                RichText::new(inst.loader.display_name())
+                                    .size(11.0)
+                                    .color(fg),
+                            );
+                        });
+                    });
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let play_btn = egui::Button::new(
+                        RichText::new("▶  PLAY")
+                            .strong()
+                            .color(Color32::from_rgb(10, 14, 20)),
+                    )
+                    .fill(theme::ACCENT_CYAN)
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                    .min_size(egui::vec2(106.0, 36.0));
+                    if ui.add_enabled(!busy, play_btn).clicked() {
+                        launch_now = true;
+                    }
+                });
+            });
+        });
+
+        if save_name_now {
+            let trimmed = self.manage_name_draft.trim().to_string();
+            if !trimmed.is_empty() && trimmed != inst.name {
+                if let Some(slot) = self.instances.iter_mut().find(|i| i.id == inst.id) {
+                    slot.name = trimmed.clone();
+                    match save_instance(&self.paths, slot) {
+                        Ok(()) => {
+                            self.status_line = format!("Renamed instance to '{trimmed}'");
+                        }
+                        Err(e) => {
+                            self.status_line = format!("Failed to save instance name: {e}");
+                        }
+                    }
+                }
+            } else if trimmed.is_empty() {
+                self.manage_name_draft = inst.name.clone();
+            }
+        }
+        if launch_now {
+            self.trigger_launch_instance(ctx.clone(), inst.id.clone());
+        }
+
+        // Quick Actions card
+        theme::card_frame()
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if theme::secondary_button(ui, "Open Folder").clicked() {
+                        if let Err(e) = open::that(&inst.game_dir) {
+                            self.status_line = format!("Failed to open folder: {e}");
+                        }
+                    }
+
+                    let can_delete = self.instances.len() > 1;
+                    ui.add_enabled_ui(can_delete, |ui| {
+                        let resp = theme::uninstall_button(ui, "Delete Instance", 118.0);
+                        let resp = if can_delete {
+                            resp.on_hover_text("Delete this instance permanently")
+                        } else {
+                            resp.on_disabled_hover_text("At least one instance is required.")
+                        };
+                        if resp.clicked() {
+                            self.confirm_delete_instance =
+                                Some((inst.id.clone(), inst.name.clone()));
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&inst.game_dir)
+                                .size(11.0)
+                                .monospace()
+                                .color(theme::TEXT_DIM),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&inst.game_dir);
+                });
+            });
+
+        ui.add_space(6.0);
+
+        // Installed Mods section scoped to this instance
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Installed Mods ({})", self.installed_mods.len()))
+                    .size(15.0)
+                    .strong()
+                    .color(theme::TEXT_BRIGHT),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::secondary_button(ui, "Refresh").clicked() {
+                    self.reload_installed_mods();
+                }
+                let add_btn = egui::Button::new(
+                    RichText::new("+ Add Mods")
+                        .size(12.5)
+                        .strong()
+                        .color(Color32::from_rgb(10, 14, 20)),
+                )
+                .fill(theme::ACCENT_CYAN)
+                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                .min_size(egui::vec2(104.0, 30.0));
+                if ui
+                    .add_enabled(inst.loader != ModLoader::Vanilla, add_btn)
+                    .on_disabled_hover_text("Vanilla instances do not load Fabric mods.")
+                    .clicked()
+                {
+                    self.select_instance(inst.id.clone());
+                    self.active_page = ActivePage::Mods;
+                    self.mods_tab = ModsSubTab::Browse;
+                    self.focus_mod_search = true;
+                    let key = format!(
+                        "{}:{}:{}",
+                        inst.id, inst.minecraft_version, self.mod_search_query
+                    );
+                    if self.mod_search_loaded_for.as_deref() != Some(key.as_str()) {
+                        self.run_mod_search(ctx.clone());
+                    }
+                }
+            });
+        });
+
+        if let Some((ref notice, color)) = self.mod_notice {
+            ui.label(RichText::new(notice).size(12.0).color(color));
+        }
+
+        if self.installed_mods.is_empty() {
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("No mod JARs installed in this instance yet. Click '+ Add Mods' to browse Modrinth.")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+        } else {
+            self.render_installed_mod_rows(ui, ctx, &inst);
         }
     }
 
@@ -3219,6 +3485,15 @@ impl LeptonApp {
             return;
         }
 
+        self.render_installed_mod_rows(ui, ctx, active);
+    }
+
+    fn render_installed_mod_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        active: &InstanceConfig,
+    ) {
         let mut toggle_name: Option<String> = None;
         let mut uninstall_target: Option<(String, String)> = None;
         let game_dir = PathBuf::from(&active.game_dir);
@@ -4974,6 +5249,73 @@ impl LeptonApp {
     }
 
     fn render_uninstall_modal(&mut self, ctx: &egui::Context) {
+        if let Some((inst_id, inst_name)) = self.confirm_delete_instance.clone() {
+            let mut keep_open = true;
+            let mut cancel = false;
+            let mut confirm = false;
+
+            egui::Window::new(
+                RichText::new("Delete Instance?")
+                    .size(15.0)
+                    .strong()
+                    .color(theme::TEXT_BRIGHT),
+            )
+            .open(&mut keep_open)
+            .collapsible(false)
+            .resizable(false)
+            .frame(theme::modal_frame())
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(420.0, 156.0))
+            .show(ctx, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!("Are you sure you want to delete {inst_name}?"))
+                        .size(13.0)
+                        .color(theme::TEXT_INPUT),
+                );
+                ui.label(
+                    RichText::new(
+                        "This permanently removes the instance folder, worlds, and installed mods from disk.",
+                    )
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::secondary_button(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if theme::destructive_button(ui, "Delete", 104.0).clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+
+            if confirm {
+                match delete_instance(&self.paths, &inst_id) {
+                    Ok(()) => {
+                        self.instances.retain(|i| i.id != inst_id);
+                        if self.managing_instance_id.as_deref() == Some(inst_id.as_str()) {
+                            self.managing_instance_id = None;
+                        }
+                        if self.selected_instance_id == inst_id {
+                            if let Some(first) = self.instances.first().cloned() {
+                                self.select_instance(first.id);
+                            }
+                        }
+                        self.status_line = format!("Deleted instance '{inst_name}'");
+                    }
+                    Err(e) => {
+                        self.status_line = format!("Failed to delete '{inst_name}': {e}");
+                    }
+                }
+                self.confirm_delete_instance = None;
+            } else if cancel || !keep_open {
+                self.confirm_delete_instance = None;
+            }
+            return;
+        }
+
         if let Some((skin_id, skin_name)) = self.confirm_remove_skin.clone() {
             let mut keep_open = true;
             let mut cancel = false;
