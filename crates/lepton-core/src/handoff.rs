@@ -5,6 +5,41 @@ use lepton_ipc::{
 use std::io::BufReader;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Attempts to terminate a running game JVM (and any child processes) by PID.
+pub fn terminate_process(pid: u32) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let status = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| LeptonError::Daemon(format!("Failed to run taskkill for PID {pid}: {e}")))?;
+        if !status.success() {
+            return Err(LeptonError::Daemon(format!(
+                "Could not terminate PID {pid} (may already have exited)."
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let status = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| LeptonError::Daemon(format!("Failed to run kill for PID {pid}: {e}")))?;
+        if !status.success() {
+            return Err(LeptonError::Daemon(format!(
+                "Could not terminate PID {pid} (may already have exited)."
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// Locates the sibling `lepton-daemon` executable next to `lepton-launcher`,
 /// falling back to `PATH`.
@@ -29,6 +64,16 @@ pub fn locate_daemon_binary() -> PathBuf {
 /// waits for `JvmStarted`, and disconnects cleanly so the GUI process can exit
 /// with zero resident overhead.
 pub fn spawn_and_handoff(spec: LaunchSpec) -> Result<u32> {
+    let cancel = AtomicBool::new(false);
+    spawn_and_handoff_cancellable(spec, &cancel)
+}
+
+/// Cancellable variant of [`spawn_and_handoff`]. If `cancel` is triggered before
+/// handoff completes, kills the daemon/JVM cleanly and returns a cancellation error.
+pub fn spawn_and_handoff_cancellable(spec: LaunchSpec, cancel: &AtomicBool) -> Result<u32> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(LeptonError::Daemon("Launch canceled".to_string()));
+    }
     let daemon_path = locate_daemon_binary();
     let mut cmd = Command::new(&daemon_path);
     cmd.arg("--ipc-stdio")
@@ -42,6 +87,12 @@ pub fn spawn_and_handoff(spec: LaunchSpec) -> Result<u32> {
             daemon_path.display()
         ))
     })?;
+
+    if cancel.load(Ordering::SeqCst) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(LeptonError::Daemon("Launch canceled".to_string()));
+    }
 
     let mut stdin = child
         .stdin
@@ -63,6 +114,12 @@ pub fn spawn_and_handoff(spec: LaunchSpec) -> Result<u32> {
         )));
     }
 
+    if cancel.load(Ordering::SeqCst) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(LeptonError::Daemon("Launch canceled".to_string()));
+    }
+
     // Send LaunchJvm command.
     write_message(
         &mut stdin,
@@ -75,7 +132,13 @@ pub fn spawn_and_handoff(spec: LaunchSpec) -> Result<u32> {
     let reply: IpcEventEnvelope = read_message(&mut reader)?
         .ok_or_else(|| LeptonError::Daemon("Daemon closed stdout before JvmStarted".to_string()))?;
     match reply.event {
-        DaemonEvent::JvmStarted { jvm_pid, .. } => Ok(jvm_pid),
+        DaemonEvent::JvmStarted { jvm_pid, .. } => {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = terminate_process(jvm_pid);
+                return Err(LeptonError::Daemon("Launch canceled".to_string()));
+            }
+            Ok(jvm_pid)
+        }
         DaemonEvent::Error { message } => Err(LeptonError::Daemon(message)),
         other => Err(LeptonError::Daemon(format!(
             "Unexpected daemon handoff response: {other:?}"

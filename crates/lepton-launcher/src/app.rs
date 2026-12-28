@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_CACHED_MOD_ICONS: usize = 64;
@@ -14,7 +16,7 @@ use lepton_abi::{
     VersionSummary, DAEMON_MEMORY_BUDGET_MB, TOTAL_MEMORY_BUDGET_MB,
 };
 use lepton_core::auth::{offline_session, offline_uuid, AuthClient, DeviceCodeResponse};
-use lepton_core::handoff::spawn_and_handoff;
+use lepton_core::handoff::{spawn_and_handoff_cancellable, terminate_process};
 use lepton_core::instance::{
     create_instance, delete_instance, list_instances, load_config,
     load_or_create_default_instance, prepare_full_boot_spec, save_config, save_instance,
@@ -59,6 +61,20 @@ enum ActivePage {
 enum ModsSubTab {
     Installed,
     Browse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LaunchState {
+    Idle,
+    Launching { instance_id: String },
+    Running { instance_id: String, jvm_pid: u32 },
+}
+
+enum InstanceAction {
+    None,
+    Play,
+    CancelLaunch,
+    Stop(u32),
 }
 
 struct ConfirmUninstall {
@@ -142,14 +158,22 @@ enum WorkerEvent {
         skipped: Vec<String>,
     },
     LaunchProgress {
+        instance_id: String,
         label: String,
         fraction: f32,
     },
     InstanceUpdated(InstanceConfig),
     LaunchHandedOff {
+        instance_id: String,
         jvm_pid: u32,
     },
-    LaunchFailed(String),
+    LaunchCanceled {
+        instance_id: String,
+    },
+    LaunchFailed {
+        instance_id: String,
+        error: String,
+    },
 }
 
 struct NewInstanceDraft {
@@ -256,6 +280,9 @@ pub struct LeptonApp {
 
     // Status & auth state
     busy_label: Option<String>,
+    launch_state: LaunchState,
+    launch_cancel_flag: Option<Arc<AtomicBool>>,
+    launch_task: Option<tokio::task::JoinHandle<()>>,
     launch_progress: Option<(String, f32)>,
     launch_error: Option<String>,
     status_line: String,
@@ -424,6 +451,9 @@ impl LeptonApp {
             tx,
             rx,
             busy_label: None,
+            launch_state: LaunchState::Idle,
+            launch_cancel_flag: None,
+            launch_task: None,
             launch_progress: None,
             launch_error: None,
             status_line: format!(
@@ -711,10 +741,19 @@ impl LeptonApp {
                         self.status_line = msg;
                     }
                 }
-                WorkerEvent::LaunchProgress { label, fraction } => {
-                    self.launch_progress = Some((label.clone(), fraction));
-                    self.busy_label = Some(label.clone());
-                    self.status_line = label;
+                WorkerEvent::LaunchProgress {
+                    instance_id,
+                    label,
+                    fraction,
+                } => {
+                    if matches!(
+                        &self.launch_state,
+                        LaunchState::Launching { instance_id: active } if active == &instance_id
+                    ) {
+                        self.launch_progress = Some((label.clone(), fraction));
+                        self.busy_label = Some(label.clone());
+                        self.status_line = label;
+                    }
                 }
                 WorkerEvent::InstanceUpdated(updated) => {
                     if let Some(slot) = self.instances.iter_mut().find(|i| i.id == updated.id) {
@@ -722,8 +761,25 @@ impl LeptonApp {
                     }
                     self.reload_installed_mods();
                 }
-                WorkerEvent::LaunchHandedOff { jvm_pid } => {
+                WorkerEvent::LaunchHandedOff {
+                    instance_id,
+                    jvm_pid,
+                } => {
+                    let matches_active = matches!(
+                        &self.launch_state,
+                        LaunchState::Launching { instance_id: active } if active == &instance_id
+                    );
+                    if !matches_active {
+                        let _ = terminate_process(jvm_pid);
+                        continue;
+                    }
                     self.busy_label = None;
+                    self.launch_cancel_flag = None;
+                    self.launch_task = None;
+                    self.launch_state = LaunchState::Running {
+                        instance_id,
+                        jvm_pid,
+                    };
                     self.launch_progress = Some((format!("Running (PID {jvm_pid})"), 1.0));
                     self.launch_error = None;
                     self.status_line = format!(
@@ -733,11 +789,32 @@ impl LeptonApp {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
                 }
-                WorkerEvent::LaunchFailed(err) => {
-                    self.busy_label = None;
-                    self.launch_progress = None;
-                    self.launch_error = Some(err.clone());
-                    self.status_line = format!("Launch failed: {err}");
+                WorkerEvent::LaunchCanceled { instance_id } => {
+                    if matches!(
+                        &self.launch_state,
+                        LaunchState::Launching { instance_id: active } if active == &instance_id
+                    ) {
+                        self.busy_label = None;
+                        self.launch_cancel_flag = None;
+                        self.launch_task = None;
+                        self.launch_state = LaunchState::Idle;
+                        self.launch_progress = None;
+                        self.status_line = "Launch canceled".to_string();
+                    }
+                }
+                WorkerEvent::LaunchFailed { instance_id, error } => {
+                    if matches!(
+                        &self.launch_state,
+                        LaunchState::Launching { instance_id: active } if active == &instance_id
+                    ) {
+                        self.busy_label = None;
+                        self.launch_cancel_flag = None;
+                        self.launch_task = None;
+                        self.launch_state = LaunchState::Idle;
+                        self.launch_progress = None;
+                        self.launch_error = Some(error.clone());
+                        self.status_line = format!("Launch failed: {error}");
+                    }
                 }
             }
         }
@@ -1516,7 +1593,129 @@ impl LeptonApp {
         });
     }
 
+    fn cancel_launch(&mut self) {
+        if let Some(flag) = self.launch_cancel_flag.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(handle) = self.launch_task.take() {
+            handle.abort();
+        }
+        self.launch_state = LaunchState::Idle;
+        self.busy_label = None;
+        self.launch_progress = None;
+        self.launch_error = None;
+        self.status_line = "Launch canceled".to_string();
+    }
+
+    fn stop_running_instance(&mut self, jvm_pid: u32) {
+        match terminate_process(jvm_pid) {
+            Ok(()) => {
+                self.status_line = format!("Stopped game process (PID {jvm_pid})");
+            }
+            Err(e) => {
+                self.status_line = format!("Game exited or could not stop PID {jvm_pid}: {e}");
+            }
+        }
+        self.launch_state = LaunchState::Idle;
+        self.launch_progress = None;
+    }
+
+    fn instance_action_button(
+        &self,
+        ui: &mut egui::Ui,
+        instance_id: &str,
+        min_size: egui::Vec2,
+    ) -> InstanceAction {
+        let is_launching_this = matches!(
+            &self.launch_state,
+            LaunchState::Launching { instance_id: id } if id == instance_id
+        );
+        let running_this_pid = match &self.launch_state {
+            LaunchState::Running {
+                instance_id: id,
+                jvm_pid,
+            } if id == instance_id => Some(*jvm_pid),
+            _ => None,
+        };
+        let other_active = match &self.launch_state {
+            LaunchState::Idle => false,
+            LaunchState::Launching { instance_id: id }
+            | LaunchState::Running {
+                instance_id: id, ..
+            } => id != instance_id,
+        };
+
+        if is_launching_this {
+            let btn = egui::Button::new(
+                RichText::new("Cancel Launch")
+                    .strong()
+                    .color(Color32::from_rgb(254, 202, 202)),
+            )
+            .fill(Color32::from_rgb(59, 29, 34))
+            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68)))
+            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+            .min_size(min_size);
+            if ui
+                .add(btn)
+                .on_hover_text("Abort the active launch")
+                .clicked()
+            {
+                return InstanceAction::CancelLaunch;
+            }
+            return InstanceAction::None;
+        }
+
+        if let Some(pid) = running_this_pid {
+            let btn = egui::Button::new(
+                RichText::new("■  Stop")
+                    .strong()
+                    .color(Color32::from_rgb(254, 202, 202)),
+            )
+            .fill(Color32::from_rgb(59, 29, 34))
+            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68)))
+            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+            .min_size(min_size);
+            if ui
+                .add(btn)
+                .on_hover_text(format!("Running (PID {pid}) — click to stop"))
+                .clicked()
+            {
+                return InstanceAction::Stop(pid);
+            }
+            return InstanceAction::None;
+        }
+
+        let play_enabled = !other_active && self.busy_label.is_none();
+        let play_btn = egui::Button::new(
+            RichText::new("▶  PLAY")
+                .strong()
+                .color(if play_enabled {
+                    Color32::from_rgb(10, 14, 20)
+                } else {
+                    theme::TEXT_DIM
+                }),
+        )
+        .fill(if play_enabled {
+            theme::ACCENT_CYAN
+        } else {
+            theme::BG_HOVER
+        })
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+        .min_size(min_size);
+        let resp = ui.add_enabled(play_enabled, play_btn);
+        if resp
+            .on_disabled_hover_text("Another launch or task is currently in progress.")
+            .clicked()
+        {
+            return InstanceAction::Play;
+        }
+        InstanceAction::None
+    }
+
     fn trigger_launch_instance(&mut self, ctx: egui::Context, instance_id: String) {
+        if !matches!(self.launch_state, LaunchState::Idle) {
+            return;
+        }
         let Some(mut instance) = self.instances.iter().find(|i| i.id == instance_id).cloned()
         else {
             return;
@@ -1545,6 +1744,11 @@ impl LeptonApp {
             return;
         }
 
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.launch_state = LaunchState::Launching {
+            instance_id: instance.id.clone(),
+        };
+        self.launch_cancel_flag = Some(Arc::clone(&cancel_flag));
         self.launch_error = None;
         self.launch_progress = Some(("Resolving manifest...".to_string(), 0.03));
         self.busy_label = Some("Resolving manifest...".to_string());
@@ -1554,10 +1758,13 @@ impl LeptonApp {
         let global_ram_mb = self.config.global_ram_mb;
         let danger_zone = self.config.danger_zone.clone();
         let tx = self.tx.clone();
+        let task_instance_id = instance.id.clone();
 
-        self.rt.spawn(async move {
+        let handle = self.rt.spawn(async move {
             let progress_tx = tx.clone();
             let progress_ctx = ctx.clone();
+            let progress_inst_id = task_instance_id.clone();
+            let progress_cancel = Arc::clone(&cancel_flag);
             let spec_res = prepare_full_boot_spec(
                 &http,
                 &paths,
@@ -1566,7 +1773,11 @@ impl LeptonApp {
                 global_ram_mb,
                 &danger_zone,
                 move |stage| {
+                    if progress_cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
                     let _ = progress_tx.send(WorkerEvent::LaunchProgress {
+                        instance_id: progress_inst_id.clone(),
                         label: stage.label(),
                         fraction: stage.fraction(),
                     });
@@ -1575,32 +1786,64 @@ impl LeptonApp {
             )
             .await;
 
+            if cancel_flag.load(Ordering::SeqCst) {
+                let _ = tx.send(WorkerEvent::LaunchCanceled {
+                    instance_id: task_instance_id,
+                });
+                ctx.request_repaint();
+                return;
+            }
+
             let _ = tx.send(WorkerEvent::InstanceUpdated(instance));
             let spec = match spec_res {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = tx.send(WorkerEvent::LaunchFailed(e.to_string()));
+                    let _ = tx.send(WorkerEvent::LaunchFailed {
+                        instance_id: task_instance_id,
+                        error: e.to_string(),
+                    });
                     ctx.request_repaint();
                     return;
                 }
             };
 
-            let handoff_res = tokio::task::spawn_blocking(move || spawn_and_handoff(spec)).await;
+            let handoff_cancel = Arc::clone(&cancel_flag);
+            let handoff_res =
+                tokio::task::spawn_blocking(move || spawn_and_handoff_cancellable(spec, &handoff_cancel))
+                    .await;
+            if cancel_flag.load(Ordering::SeqCst) {
+                if let Ok(Ok(jvm_pid)) = handoff_res {
+                    let _ = terminate_process(jvm_pid);
+                }
+                let _ = tx.send(WorkerEvent::LaunchCanceled {
+                    instance_id: task_instance_id,
+                });
+                ctx.request_repaint();
+                return;
+            }
             match handoff_res {
                 Ok(Ok(jvm_pid)) => {
-                    let _ = tx.send(WorkerEvent::LaunchHandedOff { jvm_pid });
+                    let _ = tx.send(WorkerEvent::LaunchHandedOff {
+                        instance_id: task_instance_id,
+                        jvm_pid,
+                    });
                 }
                 Ok(Err(e)) => {
-                    let _ = tx.send(WorkerEvent::LaunchFailed(e.to_string()));
+                    let _ = tx.send(WorkerEvent::LaunchFailed {
+                        instance_id: task_instance_id,
+                        error: e.to_string(),
+                    });
                 }
                 Err(e) => {
-                    let _ = tx.send(WorkerEvent::LaunchFailed(format!(
-                        "Daemon handoff task panicked: {e}"
-                    )));
+                    let _ = tx.send(WorkerEvent::LaunchFailed {
+                        instance_id: task_instance_id,
+                        error: format!("Daemon handoff task panicked: {e}"),
+                    });
                 }
             }
             ctx.request_repaint();
         });
+        self.launch_task = Some(handle);
     }
 
     fn refresh_developer_session(&mut self) {
@@ -1958,6 +2201,8 @@ impl LeptonApp {
         let card_w = ((available_w - card_gap * (cols as f32 - 1.0)) / cols as f32).max(230.0);
 
         let mut launch_id: Option<String> = None;
+        let mut cancel_requested = false;
+        let mut stop_pid: Option<u32> = None;
         let mut manage_id: Option<String> = None;
         let mut delete_confirmed_id: Option<String> = None;
 
@@ -2043,15 +2288,21 @@ impl LeptonApp {
 
                                 // Card actions
                                 ui.horizontal(|ui| {
-                                    let play_btn = egui::Button::new(
-                                        RichText::new("▶  PLAY")
-                                            .strong()
-                                            .color(Color32::from_rgb(10, 14, 20)),
-                                    )
-                                    .fill(theme::ACCENT_CYAN)
-                                    .min_size(egui::vec2(92.0, 32.0));
-                                    if ui.add_enabled(!busy, play_btn).clicked() {
-                                        launch_id = Some(inst.id.clone());
+                                    match self.instance_action_button(
+                                        ui,
+                                        &inst.id,
+                                        egui::vec2(102.0, 32.0),
+                                    ) {
+                                        InstanceAction::Play => {
+                                            launch_id = Some(inst.id.clone());
+                                        }
+                                        InstanceAction::CancelLaunch => {
+                                            cancel_requested = true;
+                                        }
+                                        InstanceAction::Stop(pid) => {
+                                            stop_pid = Some(pid);
+                                        }
+                                        InstanceAction::None => {}
                                     }
 
                                     if theme::secondary_button(ui, "Manage").clicked() {
@@ -2097,6 +2348,12 @@ impl LeptonApp {
             ui.add_space(6.0);
         }
 
+        if cancel_requested {
+            self.cancel_launch();
+        }
+        if let Some(pid) = stop_pid {
+            self.stop_running_instance(pid);
+        }
         if let Some(id) = launch_id {
             self.trigger_launch_instance(ctx.clone(), id);
         }
@@ -2136,7 +2393,6 @@ impl LeptonApp {
             self.managing_instance_id = None;
             return;
         };
-        let busy = self.busy_label.is_some();
 
         // Top navigation bar
         ui.horizontal(|ui| {
@@ -2153,7 +2409,7 @@ impl LeptonApp {
 
         // Header card: icon, editable name, read-only version/loader badges, Play button
         let mut save_name_now = false;
-        let mut launch_now = false;
+        let mut manage_action = InstanceAction::None;
         theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -2228,17 +2484,8 @@ impl LeptonApp {
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let play_btn = egui::Button::new(
-                        RichText::new("▶  PLAY")
-                            .strong()
-                            .color(Color32::from_rgb(10, 14, 20)),
-                    )
-                    .fill(theme::ACCENT_CYAN)
-                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
-                    .min_size(egui::vec2(106.0, 36.0));
-                    if ui.add_enabled(!busy, play_btn).clicked() {
-                        launch_now = true;
-                    }
+                    manage_action =
+                        self.instance_action_button(ui, &inst.id, egui::vec2(118.0, 36.0));
                 });
             });
         });
@@ -2261,8 +2508,17 @@ impl LeptonApp {
                 self.manage_name_draft = inst.name.clone();
             }
         }
-        if launch_now {
-            self.trigger_launch_instance(ctx.clone(), inst.id.clone());
+        match manage_action {
+            InstanceAction::Play => {
+                self.trigger_launch_instance(ctx.clone(), inst.id.clone());
+            }
+            InstanceAction::CancelLaunch => {
+                self.cancel_launch();
+            }
+            InstanceAction::Stop(pid) => {
+                self.stop_running_instance(pid);
+            }
+            InstanceAction::None => {}
         }
 
         // Quick Actions card
