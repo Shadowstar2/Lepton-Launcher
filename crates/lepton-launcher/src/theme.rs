@@ -187,18 +187,27 @@ pub fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let desired = egui::vec2(pad_x + arrow_w + gap + text_galley.size().x + pad_x, 34.0_f32);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
+        let pressed = response.is_pointer_button_down_on();
         let hovered = response.hovered();
-        let bg = if hovered {
-            Color32::from_rgb(0x2A, 0x32, 0x42)
+        let (bg, border, fg) = if pressed {
+            (
+                Color32::from_rgb(0x1A, 0x22, 0x30),
+                ACCENT_CYAN,
+                Color32::from_rgb(0xF3, 0xF4, 0xF6),
+            )
+        } else if hovered {
+            (
+                Color32::from_rgb(0x2B, 0x34, 0x45),
+                ACCENT_CYAN,
+                Color32::WHITE,
+            )
         } else {
-            Color32::from_rgb(0x1F, 0x24, 0x30)
+            (
+                Color32::from_rgb(0x1F, 0x24, 0x30),
+                Color32::from_rgb(0x32, 0x3A, 0x4A),
+                Color32::from_rgb(0xE5, 0xE7, 0xEB),
+            )
         };
-        let border = if hovered {
-            Color32::from_rgb(0x4B, 0x55, 0x63)
-        } else {
-            Color32::from_rgb(0x3A, 0x42, 0x52)
-        };
-        let fg = Color32::from_rgb(0xE5, 0xE7, 0xEB);
         ui.painter().rect(
             rect,
             CornerRadius::same(RADIUS_CONTROL),
@@ -271,14 +280,155 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, accent: Color32) -> egui:
     clickable_cursor(response)
 }
 
-/// Subtle dark secondary button (`#1E222B`, hover `#2A303D`, `#2E3440` border, `#E2E8F0` text).
+/// Interactive secondary button with dynamic idle, hover, and pressed states
+/// (used by Manage, Open Folder, Save, Refresh, etc.).
 pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let btn = egui::Button::new(egui::RichText::new(label).size(12.5).color(TEXT_PRIMARY))
-        .fill(BG_HOVER)
-        .stroke(Stroke::new(1.0_f32, BORDER_BUTTON))
-        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
-        .min_size(egui::vec2(0.0_f32, 30.0_f32));
-    clickable_cursor(ui.add(btn))
+    let font = FontId::proportional(12.5);
+    let text_galley =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), font, Color32::from_rgb(0xD1, 0xD5, 0xDB));
+    let pad_x = 12.0_f32;
+    let desired = egui::vec2(text_galley.size().x + pad_x * 2.0, 30.0_f32);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let pressed = response.is_pointer_button_down_on();
+        let hovered = response.hovered();
+        let (bg, border, fg) = if pressed {
+            (
+                Color32::from_rgb(0x1A, 0x22, 0x30),
+                ACCENT_CYAN,
+                Color32::from_rgb(0xF3, 0xF4, 0xF6),
+            )
+        } else if hovered {
+            (
+                Color32::from_rgb(0x2B, 0x34, 0x45),
+                ACCENT_CYAN,
+                Color32::WHITE,
+            )
+        } else {
+            (
+                Color32::from_rgb(0x1F, 0x24, 0x30),
+                Color32::from_rgb(0x32, 0x3A, 0x4A),
+                Color32::from_rgb(0xD1, 0xD5, 0xDB),
+            )
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(RADIUS_CONTROL),
+            bg,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(
+            rect.center().x - text_galley.size().x * 0.5,
+            rect.center().y - text_galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, text_galley, fg);
+    }
+    clickable_cursor(response)
+}
+
+/// Interactive primary cyan action button (`PLAY`, etc.) with crisp hover and press feedback.
+pub fn primary_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    min_size: egui::Vec2,
+    enabled: bool,
+) -> egui::Response {
+    let font = FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::from_rgb(10, 14, 20));
+    let desired = egui::vec2(
+        (galley.size().x + 28.0).max(min_size.x),
+        min_size.y.max(30.0),
+    );
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(desired, sense);
+    if ui.is_rect_visible(rect) {
+        let (bg, fg) = if !enabled {
+            (BG_HOVER, TEXT_DIM)
+        } else if response.is_pointer_button_down_on() {
+            (
+                Color32::from_rgb(0x0E, 0xA5, 0xE9),
+                Color32::from_rgb(10, 14, 20),
+            )
+        } else if response.hovered() {
+            (
+                Color32::from_rgb(0x67, 0xD4, 0xFF),
+                Color32::from_rgb(10, 14, 20),
+            )
+        } else {
+            (ACCENT_CYAN, Color32::from_rgb(10, 14, 20))
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), bg);
+        let text_pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, fg);
+    }
+    if enabled {
+        clickable_cursor(response)
+    } else {
+        response
+    }
+}
+
+/// Interactive red-accent action button (`Cancel Launch`, `Stop`) with hover and press feedback.
+pub fn danger_action_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    min_size: egui::Vec2,
+) -> egui::Response {
+    let font = FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::from_rgb(0xFE, 0xCA, 0xCA));
+    let desired = egui::vec2(
+        (galley.size().x + 24.0).max(min_size.x),
+        min_size.y.max(30.0),
+    );
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let (bg, border, fg) = if response.is_pointer_button_down_on() {
+            (
+                Color32::from_rgb(0x2D, 0x14, 0x18),
+                Color32::from_rgb(0xF8, 0x71, 0x71),
+                Color32::from_rgb(0xFE, 0xE2, 0xE2),
+            )
+        } else if response.hovered() {
+            (
+                Color32::from_rgb(0x54, 0x25, 0x2C),
+                Color32::from_rgb(0xF8, 0x71, 0x71),
+                Color32::WHITE,
+            )
+        } else {
+            (
+                Color32::from_rgb(0x3B, 0x1D, 0x22),
+                Color32::from_rgb(0xEF, 0x44, 0x44),
+                Color32::from_rgb(0xFE, 0xCA, 0xCA),
+            )
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(RADIUS_CONTROL),
+            bg,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, fg);
+    }
+    clickable_cursor(response)
 }
 
 /// Crisp dark selectable pill button for modal presets and loader toggles.
@@ -332,26 +482,29 @@ pub fn outline_accent_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui
     clickable_cursor(response)
 }
 
-/// Interactive `Uninstall` button (`#1E222B` fill, `#2E3440` border, red `#EF4444` / `#3B1D22` hover tint).
+/// Interactive `Uninstall` button (`#1F2430` fill, `#323A4A` border, red `#EF4444` / `#3B1D22` hover, tactile press).
 pub fn uninstall_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Response {
     let desired = egui::vec2(width, 32.0_f32);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        let bg = if hovered {
-            Color32::from_rgb(59, 29, 34) // #3B1D22
+        let (bg, border, text_col) = if response.is_pointer_button_down_on() {
+            (
+                Color32::from_rgb(0x2C, 0x14, 0x18),
+                Color32::from_rgb(0xF8, 0x71, 0x71),
+                Color32::from_rgb(0xFE, 0xE2, 0xE2),
+            )
+        } else if response.hovered() {
+            (
+                Color32::from_rgb(59, 29, 34), // #3B1D22
+                Color32::from_rgb(239, 68, 68), // #EF4444
+                Color32::from_rgb(252, 165, 165),
+            )
         } else {
-            BG_HOVER // #1E222B
-        };
-        let border = if hovered {
-            Color32::from_rgb(239, 68, 68) // #EF4444
-        } else {
-            BORDER_BUTTON // #2E3440
-        };
-        let text_col = if hovered {
-            Color32::from_rgb(239, 68, 68)
-        } else {
-            TEXT_PRIMARY
+            (
+                Color32::from_rgb(0x1F, 0x24, 0x30),
+                Color32::from_rgb(0x32, 0x3A, 0x4A),
+                Color32::from_rgb(0xD1, 0xD5, 0xDB),
+            )
         };
         ui.painter().rect(
             rect,
@@ -371,13 +524,14 @@ pub fn uninstall_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Res
     clickable_cursor(response)
 }
 
-/// Destructive modal confirmation button (`#3B1D22` fill, `#EF4444` border/text).
+/// Destructive modal confirmation button (`#3B1D22` fill, `#EF4444` border/text, tactile hover & press).
 pub fn destructive_button(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Response {
     let desired = egui::vec2(width, 32.0_f32);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        let bg = if hovered {
+        let bg = if response.is_pointer_button_down_on() {
+            Color32::from_rgb(45, 20, 24)
+        } else if response.hovered() {
             Color32::from_rgb(92, 34, 42)
         } else {
             Color32::from_rgb(59, 29, 34) // #3B1D22

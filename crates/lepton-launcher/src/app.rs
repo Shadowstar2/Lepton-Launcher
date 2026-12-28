@@ -1646,16 +1646,7 @@ impl LeptonApp {
         };
 
         if is_launching_this {
-            let btn = egui::Button::new(
-                RichText::new("Cancel Launch")
-                    .strong()
-                    .color(Color32::from_rgb(254, 202, 202)),
-            )
-            .fill(Color32::from_rgb(59, 29, 34))
-            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68)))
-            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
-            .min_size(min_size);
-            if theme::clickable_cursor(ui.add(btn))
+            if theme::danger_action_button(ui, "Cancel Launch", min_size)
                 .on_hover_text("Abort the active launch")
                 .clicked()
             {
@@ -1665,16 +1656,7 @@ impl LeptonApp {
         }
 
         if let Some(pid) = running_this_pid {
-            let btn = egui::Button::new(
-                RichText::new("■  Stop")
-                    .strong()
-                    .color(Color32::from_rgb(254, 202, 202)),
-            )
-            .fill(Color32::from_rgb(59, 29, 34))
-            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68)))
-            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
-            .min_size(min_size);
-            if theme::clickable_cursor(ui.add(btn))
+            if theme::danger_action_button(ui, "■  Stop", min_size)
                 .on_hover_text(format!("Running (PID {pid}) — click to stop"))
                 .clicked()
             {
@@ -1684,27 +1666,7 @@ impl LeptonApp {
         }
 
         let play_enabled = !other_active && self.busy_label.is_none();
-        let play_btn = egui::Button::new(
-            RichText::new("▶  PLAY")
-                .strong()
-                .color(if play_enabled {
-                    Color32::from_rgb(10, 14, 20)
-                } else {
-                    theme::TEXT_DIM
-                }),
-        )
-        .fill(if play_enabled {
-            theme::ACCENT_CYAN
-        } else {
-            theme::BG_HOVER
-        })
-        .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
-        .min_size(min_size);
-        let resp = if play_enabled {
-            theme::clickable_cursor(ui.add_enabled(true, play_btn))
-        } else {
-            ui.add_enabled(false, play_btn)
-        };
+        let resp = theme::primary_button(ui, "▶  PLAY", min_size, play_enabled);
         if resp
             .on_disabled_hover_text("Another launch or task is currently in progress.")
             .clicked()
