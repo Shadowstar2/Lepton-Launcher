@@ -54,6 +54,12 @@ cargo build --release --workspace
 - Workspace version: `1.0.0` (first release tag: `v1.0.0`).
 - Commit history follows [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `chore:`, `refactor:`, `docs:`).
 
+## Disclaimer
+
+Lepton Launcher is an independent, unofficial project and is **not** affiliated with, associated with, authorized by, endorsed by, or sponsored by Mojang AB, Microsoft Corporation, or Minecraft.
+
+Minecraft is a trademark of Mojang AB. All other trademarks and copyrights belong to their respective owners.
+
 ## License
 
 MIT
