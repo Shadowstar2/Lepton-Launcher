@@ -52,6 +52,7 @@ public final class LeptonHudConfig {
     public ModuleConfig coordinates = new ModuleConfig(false, 10, 154, DEFAULT_SCALE);
     public ModuleConfig keystrokes = new ModuleConfig(false, 10, 218, DEFAULT_SCALE);
     public ModuleConfig armorStatus = new ModuleConfig(false, 10, 306, DEFAULT_SCALE);
+    public ModuleConfig freelook = new ModuleConfig(false, 0, 0, DEFAULT_SCALE);
     /// Tab list scale factor (`0.0` = auto-scale smoothly based on GUI scale; otherwise `0.4`..=`1.2`).
     public float tabListScale = 0.0f;
 
@@ -137,6 +138,7 @@ public final class LeptonHudConfig {
         this.coordinates = new ModuleConfig(false, 10, 154, DEFAULT_SCALE);
         this.keystrokes = new ModuleConfig(false, 10, 218, DEFAULT_SCALE);
         this.armorStatus = new ModuleConfig(false, 10, 306, DEFAULT_SCALE);
+        this.freelook = new ModuleConfig(false, 0, 0, DEFAULT_SCALE);
         this.tabListScale = 0.0f;
         save();
     }
@@ -150,6 +152,7 @@ public final class LeptonHudConfig {
         if (this.coordinates == null) this.coordinates = new ModuleConfig(false, 10, 154, DEFAULT_SCALE);
         if (this.keystrokes == null) this.keystrokes = new ModuleConfig(false, 10, 218, DEFAULT_SCALE);
         if (this.armorStatus == null) this.armorStatus = new ModuleConfig(false, 10, 306, DEFAULT_SCALE);
+        if (this.freelook == null) this.freelook = new ModuleConfig(false, 0, 0, DEFAULT_SCALE);
 
         this.fps.scale = clampScale(this.fps.scale);
         this.saturation.scale = clampScale(this.saturation.scale);
@@ -159,6 +162,7 @@ public final class LeptonHudConfig {
         this.coordinates.scale = clampScale(this.coordinates.scale);
         this.keystrokes.scale = clampScale(this.keystrokes.scale);
         this.armorStatus.scale = clampScale(this.armorStatus.scale);
+        this.freelook.scale = clampScale(this.freelook.scale);
         this.tabListScale = clampTabScale(this.tabListScale);
     }
 
@@ -173,6 +177,7 @@ public final class LeptonHudConfig {
             case COORDINATES -> this.coordinates;
             case KEYSTROKES -> this.keystrokes;
             case ARMOR_STATUS -> this.armorStatus;
+            case FREELOOK -> this.freelook;
         };
     }
 
@@ -184,7 +189,8 @@ public final class LeptonHudConfig {
         CPS("CPS"),
         COORDINATES("Coordinates"),
         KEYSTROKES("Keystrokes"),
-        ARMOR_STATUS("Armor");
+        ARMOR_STATUS("Armor"),
+        FREELOOK("Freelook");
 
         public final String displayName;
 

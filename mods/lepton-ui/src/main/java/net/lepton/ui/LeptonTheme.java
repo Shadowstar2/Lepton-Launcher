@@ -50,6 +50,8 @@ public final class LeptonTheme {
 
     private static volatile boolean textMethodResolved = false;
     private static volatile Method drawTextWithShadowMethod = null;
+    private static volatile boolean plainTextMethodResolved = false;
+    private static volatile Method drawTextMethod = null;
 
     // Cached cross-version Window.getScaleFactor() helper
     // (returns double on 1.21.4 vs int on 1.21.6+ / 1.21.11+).
@@ -354,6 +356,103 @@ public final class LeptonTheme {
                 && p[2] == int.class
                 && p[3] == int.class
                 && p[4] == int.class;
+    }
+
+    /**
+     * Return-type-agnostic wrapper for {@code DrawContext.drawText(TextRenderer, Text, int, int, int, boolean)}
+     * ({@code method_51439}), supporting {@code shadow = false} across 1.21.4 ({@code int}) and 1.21.6+ ({@code void}).
+     */
+    public static void drawText(
+            DrawContext ctx,
+            TextRenderer tr,
+            Text text,
+            int x,
+            int y,
+            int color,
+            boolean shadow
+    ) {
+        if (!plainTextMethodResolved) {
+            resolvePlainDrawTextMethod();
+        }
+        Method m = drawTextMethod;
+        if (m != null) {
+            try {
+                m.invoke(ctx, tr, text, x, y, color, shadow);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        drawTextWithShadow(ctx, tr, text, x, y, color);
+    }
+
+    /** Return-type-agnostic centered text helper with explicit shadow flag. */
+    public static void drawCenteredText(
+            DrawContext ctx,
+            TextRenderer tr,
+            Text text,
+            int centerX,
+            int y,
+            int color,
+            boolean shadow
+    ) {
+        int x = centerX - tr.getWidth(text) / 2;
+        drawText(ctx, tr, text, x, y, color, shadow);
+    }
+
+    private static synchronized void resolvePlainDrawTextMethod() {
+        if (plainTextMethodResolved) {
+            return;
+        }
+        plainTextMethodResolved = true;
+
+        Set<String> candidateNames = new HashSet<>();
+        candidateNames.add("method_51439");
+        candidateNames.add("drawText");
+        try {
+            var resolver = FabricLoader.getInstance().getMappingResolver();
+            candidateNames.add(resolver.mapMethodName(
+                    "intermediary",
+                    "net.minecraft.class_332",
+                    "method_51439",
+                    "(Lnet/minecraft/class_327;Lnet/minecraft/class_2561;IIIZ)I"
+            ));
+            candidateNames.add(resolver.mapMethodName(
+                    "intermediary",
+                    "net.minecraft.class_332",
+                    "method_51439",
+                    "(Lnet/minecraft/class_327;Lnet/minecraft/class_2561;IIIZ)V"
+            ));
+        } catch (Throwable ignored) {
+        }
+
+        for (Method m : DrawContext.class.getMethods()) {
+            if (candidateNames.contains(m.getName()) && matchesPlainDrawTextParams(m.getParameterTypes())) {
+                drawTextMethod = m;
+                return;
+            }
+        }
+    }
+
+    private static boolean matchesPlainDrawTextParams(Class<?>[] p) {
+        return p.length == 6
+                && p[0] == TextRenderer.class
+                && p[1] == Text.class
+                && p[2] == int.class
+                && p[3] == int.class
+                && p[4] == int.class
+                && p[5] == boolean.class;
+    }
+
+    /** Draws a sleek compact pill toggle switch (18x9 px) matching modern PvP clients. */
+    public static void drawPillSwitch(DrawContext ctx, int x, int y, int w, int h, boolean enabled) {
+        int trackFill = enabled ? 0xFF0284C7 : 0xFF1E2533;
+        int trackBorder = enabled ? 0xFF38BDF8 : 0x26FFFFFF;
+        drawModernCard(ctx, x, y, w, h, trackFill, trackBorder);
+        int knobSize = Math.max(5, h - 4);
+        int knobX = enabled ? (x + w - knobSize - 2) : (x + 2);
+        int knobY = y + (h - knobSize) / 2;
+        int knobColor = enabled ? 0xFFFFFFFF : 0xFF94A3B8;
+        ctx.fill(knobX, knobY, knobX + knobSize, knobY + knobSize, knobColor);
     }
 
     /**

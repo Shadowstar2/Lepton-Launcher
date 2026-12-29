@@ -1,5 +1,6 @@
 package net.lepton.ui.mixin;
 
+import net.lepton.ui.freelook.FreelookController;
 import net.lepton.ui.hud.LeptonHudRenderer;
 import net.lepton.ui.hud.LeptonHudScreen;
 import net.minecraft.client.MinecraftClient;
@@ -44,9 +45,12 @@ public abstract class InGameHudMixin {
         this.lepton$wasRightShiftDown = rshiftDown;
 
         if (rshiftPressed && mc.currentScreen == null && mc.player != null) {
+            FreelookController.update(mc);
             mc.setScreen(new LeptonHudScreen());
             return;
         }
+
+        FreelookController.update(mc);
 
         if (mc.currentScreen == null && mc.player != null && !mc.options.hudHidden) {
             LeptonHudRenderer.sampleClicks(mc);

@@ -8,7 +8,10 @@
     "InGameHudMixin",
     "ScreenMixin",
     "StatusEffectsDisplayMixin",
-    "PlayerListHudMixin"
+    "PlayerListHudMixin",
+    "GameOptionsMixin",
+    "CameraMixin",
+    "EntityMixin"
   ],
   "injectors": {
     "defaultRequire": 1
