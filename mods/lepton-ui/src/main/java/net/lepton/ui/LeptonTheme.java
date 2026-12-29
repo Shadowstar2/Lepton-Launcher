@@ -38,8 +38,25 @@ public final class LeptonTheme {
     public static final int SCRIM_TOP = 0x990A0D12;
     public static final int SCRIM_BOTTOM = 0xCC0F1115;
 
+    // Sleek modern HUD card styling (soft translucent dark + hairline border)
+    public static final int HUD_CARD_BG = 0xA60C1018;       // rgba(12, 16, 24, 0.65)
+    public static final int HUD_CARD_BG_SOFT = 0x940C1018;  // rgba(12, 16, 24, 0.58)
+    public static final int HUD_CARD_BORDER = 0x1FFFFFFF;   // rgba(255, 255, 255, 0.12)
+    public static final int HUD_ACCENT_BORDER = 0xB338BDF8; // rgba(56, 189, 248, 0.70)
+    public static final int HUD_SNAP_LINE = 0x6638BDF8;     // rgba(56, 189, 248, 0.40)
+
     private static volatile boolean textMethodResolved = false;
     private static volatile Method drawTextWithShadowMethod = null;
+
+    // Cached cross-version DrawContext.getMatrices() scaling helpers
+    // (MatrixStack on 1.21.4–1.21.5 vs org.joml.Matrix3x2fStack on 1.21.6+/1.21.11+).
+    private static volatile boolean matrixResolved = false;
+    private static volatile Method getMatricesMethod = null;
+    private static volatile Method pushMethod = null;
+    private static volatile Method popMethod = null;
+    private static volatile Method translateMethod = null;
+    private static volatile Method scaleMethod = null;
+    private static volatile boolean matrixIs3D = false;
 
     private LeptonTheme() {}
 
@@ -74,6 +91,161 @@ public final class LeptonTheme {
         ctx.fill(x2 - 2, y + 1, x2 - 1, y + 2, borderColor);
         ctx.fill(x + 1, y2 - 2, x + 2, y2 - 1, borderColor);
         ctx.fill(x2 - 2, y2 - 2, x2 - 1, y2 - 1, borderColor);
+    }
+
+    /**
+     * Draws a sleek modern translucent card with softer 4px rounded corners and a subtle
+     * hairline 1px outer border (zero texture allocations).
+     */
+    public static void drawModernCard(
+            DrawContext ctx,
+            int x,
+            int y,
+            int width,
+            int height,
+            int fillColor,
+            int borderColor
+    ) {
+        if (width < 6 || height < 6) {
+            ctx.fill(x, y, x + width, y + height, fillColor);
+            return;
+        }
+        int x2 = x + width;
+        int y2 = y + height;
+
+        // Soft interior fill (3px corner trim for clean ~4px rounded silhouette).
+        ctx.fill(x + 3, y, x2 - 3, y2, fillColor);
+        ctx.fill(x + 2, y + 1, x + 3, y2 - 1, fillColor);
+        ctx.fill(x2 - 3, y + 1, x2 - 2, y2 - 1, fillColor);
+        ctx.fill(x + 1, y + 2, x + 2, y2 - 2, fillColor);
+        ctx.fill(x2 - 2, y + 2, x2 - 1, y2 - 2, fillColor);
+        ctx.fill(x, y + 3, x + 1, y2 - 3, fillColor);
+        ctx.fill(x2 - 1, y + 3, x2, y2 - 3, fillColor);
+
+        // Straight 1px hairline edges.
+        ctx.fill(x + 3, y, x2 - 3, y + 1, borderColor);
+        ctx.fill(x + 3, y2 - 1, x2 - 3, y2, borderColor);
+        ctx.fill(x, y + 3, x + 1, y2 - 3, borderColor);
+        ctx.fill(x2 - 1, y + 3, x2, y2 - 3, borderColor);
+
+        // Smooth 2-step corner pixels.
+        ctx.fill(x + 2, y + 1, x + 3, y + 2, borderColor);
+        ctx.fill(x + 1, y + 2, x + 2, y + 3, borderColor);
+        ctx.fill(x2 - 3, y + 1, x2 - 2, y + 2, borderColor);
+        ctx.fill(x2 - 2, y + 2, x2 - 1, y + 3, borderColor);
+        ctx.fill(x + 1, y2 - 3, x + 2, y2 - 2, borderColor);
+        ctx.fill(x + 2, y2 - 2, x + 3, y2 - 1, borderColor);
+        ctx.fill(x2 - 2, y2 - 3, x2 - 1, y2 - 2, borderColor);
+        ctx.fill(x2 - 3, y2 - 2, x2 - 2, y2 - 1, borderColor);
+    }
+
+    /**
+     * Pushes a translated & uniformly scaled matrix transform onto {@code ctx.getMatrices()}.
+     * Compatible with both {@code MatrixStack} (1.21.4–1.21.5) and
+     * {@code org.joml.Matrix3x2fStack} (1.21.6+ / 1.21.11+).
+     * Returns {@code true} if the push succeeded (always pair with {@link #popScaled}).
+     */
+    public static boolean pushScaled(DrawContext ctx, float tx, float ty, float scale) {
+        if (!matrixResolved) {
+            resolveMatrixMethods(ctx);
+        }
+        if (getMatricesMethod == null || pushMethod == null || translateMethod == null || scaleMethod == null) {
+            return false;
+        }
+        try {
+            Object matrices = getMatricesMethod.invoke(ctx);
+            if (matrices == null) {
+                return false;
+            }
+            pushMethod.invoke(matrices);
+            if (matrixIs3D) {
+                translateMethod.invoke(matrices, tx, ty, 0.0f);
+                scaleMethod.invoke(matrices, scale, scale, 1.0f);
+            } else {
+                translateMethod.invoke(matrices, tx, ty);
+                scaleMethod.invoke(matrices, scale, scale);
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Pops the matrix transform previously pushed by {@link #pushScaled}. */
+    public static void popScaled(DrawContext ctx) {
+        if (getMatricesMethod == null || popMethod == null) {
+            return;
+        }
+        try {
+            Object matrices = getMatricesMethod.invoke(ctx);
+            if (matrices != null) {
+                popMethod.invoke(matrices);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static synchronized void resolveMatrixMethods(DrawContext ctx) {
+        if (matrixResolved) {
+            return;
+        }
+        matrixResolved = true;
+        try {
+            Method getter = null;
+            for (Method m : DrawContext.class.getMethods()) {
+                if (m.getParameterCount() == 0) {
+                    String retName = m.getReturnType().getName();
+                    if (retName.equals("org.joml.Matrix3x2fStack")
+                            || retName.endsWith("MatrixStack")
+                            || retName.endsWith("class_4587")) {
+                        getter = m;
+                        break;
+                    }
+                }
+            }
+            if (getter == null) {
+                return;
+            }
+            Object matrices = getter.invoke(ctx);
+            if (matrices == null) {
+                return;
+            }
+            Class<?> cls = matrices.getClass();
+            getMatricesMethod = getter;
+
+            // Path A: 1.21.6+ / 1.21.11+ org.joml.Matrix3x2fStack (pushMatrix/popMatrix/translate(f,f)/scale(f,f)).
+            if (cls.getName().equals("org.joml.Matrix3x2fStack")) {
+                matrixIs3D = false;
+                pushMethod = cls.getMethod("pushMatrix");
+                popMethod = cls.getMethod("popMatrix");
+                translateMethod = cls.getMethod("translate", float.class, float.class);
+                scaleMethod = cls.getMethod("scale", float.class, float.class);
+                return;
+            }
+
+            // Path B: 1.21.4–1.21.5 MatrixStack (push/pop/translate(f,f,f)/scale(f,f,f)).
+            matrixIs3D = true;
+            var resolver = FabricLoader.getInstance().getMappingResolver();
+            String pushName = resolver.mapMethodName("intermediary", "net.minecraft.class_4587", "method_22903", "()V");
+            String popName = resolver.mapMethodName("intermediary", "net.minecraft.class_4587", "method_22909", "()V");
+            String transName = resolver.mapMethodName("intermediary", "net.minecraft.class_4587", "method_46416", "(FFF)V");
+            String scaleName = resolver.mapMethodName("intermediary", "net.minecraft.class_4587", "method_22905", "(FFF)V");
+            pushMethod = findMethodOrFallback(cls, pushName, "push");
+            popMethod = findMethodOrFallback(cls, popName, "pop");
+            translateMethod = findMethodOrFallback(cls, transName, "translate", float.class, float.class, float.class);
+            scaleMethod = findMethodOrFallback(cls, scaleName, "scale", float.class, float.class, float.class);
+        } catch (Throwable ignored) {
+            getMatricesMethod = null;
+        }
+    }
+
+    private static Method findMethodOrFallback(Class<?> cls, String primary, String fallback, Class<?>... params)
+            throws NoSuchMethodException {
+        try {
+            return cls.getMethod(primary, params);
+        } catch (NoSuchMethodException ignored) {
+            return cls.getMethod(fallback, params);
+        }
     }
 
     /**

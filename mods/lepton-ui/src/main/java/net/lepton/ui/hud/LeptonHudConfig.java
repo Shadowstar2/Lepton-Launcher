@@ -11,9 +11,13 @@ import java.nio.file.Path;
 
 /**
  * Persistent JSON configuration for the Lepton QoL HUD overlay (`config/lepton-ui.json`).
- * Uses Minecraft's bundled Gson — zero external mod dependencies.
+ * Stores per-module visibility, screen position, and scale factor.
  */
 public final class LeptonHudConfig {
+    public static final float MIN_SCALE = 0.5f;
+    public static final float MAX_SCALE = 2.5f;
+    public static final float DEFAULT_SCALE = 1.0f;
+
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static volatile LeptonHudConfig instance;
 
@@ -21,20 +25,29 @@ public final class LeptonHudConfig {
         public boolean enabled;
         public int x;
         public int y;
+        public float scale = DEFAULT_SCALE;
 
         public ModuleConfig() {}
 
-        public ModuleConfig(boolean enabled, int x, int y) {
+        public ModuleConfig(boolean enabled, int x, int y, float scale) {
             this.enabled = enabled;
             this.x = x;
             this.y = y;
+            this.scale = clampScale(scale);
         }
     }
 
-    public ModuleConfig fps = new ModuleConfig(true, 8, 8);
-    public ModuleConfig coordinates = new ModuleConfig(true, 8, 30);
-    public ModuleConfig keystrokes = new ModuleConfig(false, 8, 92);
-    public ModuleConfig armorStatus = new ModuleConfig(true, 8, 178);
+    public ModuleConfig fps = new ModuleConfig(true, 10, 10, DEFAULT_SCALE);
+    public ModuleConfig coordinates = new ModuleConfig(true, 10, 34, DEFAULT_SCALE);
+    public ModuleConfig keystrokes = new ModuleConfig(false, 10, 96, DEFAULT_SCALE);
+    public ModuleConfig armorStatus = new ModuleConfig(true, 10, 186, DEFAULT_SCALE);
+
+    public static float clampScale(float raw) {
+        if (Float.isNaN(raw) || Float.isInfinite(raw) || raw <= 0.0f) {
+            return DEFAULT_SCALE;
+        }
+        return Math.max(MIN_SCALE, Math.min(MAX_SCALE, raw));
+    }
 
     public static LeptonHudConfig get() {
         LeptonHudConfig current = instance;
@@ -82,24 +95,37 @@ public final class LeptonHudConfig {
         }
     }
 
+    /** Restores default position and scale (`1.0×`) for all modules and persists immediately. */
     public void resetPositions() {
         ensureDefaults();
-        this.fps.x = 8;
-        this.fps.y = 8;
-        this.coordinates.x = 8;
-        this.coordinates.y = 30;
-        this.keystrokes.x = 8;
-        this.keystrokes.y = 92;
-        this.armorStatus.x = 8;
-        this.armorStatus.y = 178;
+        this.fps.x = 10;
+        this.fps.y = 10;
+        this.fps.scale = DEFAULT_SCALE;
+
+        this.coordinates.x = 10;
+        this.coordinates.y = 34;
+        this.coordinates.scale = DEFAULT_SCALE;
+
+        this.keystrokes.x = 10;
+        this.keystrokes.y = 96;
+        this.keystrokes.scale = DEFAULT_SCALE;
+
+        this.armorStatus.x = 10;
+        this.armorStatus.y = 186;
+        this.armorStatus.scale = DEFAULT_SCALE;
         save();
     }
 
     public void ensureDefaults() {
-        if (this.fps == null) this.fps = new ModuleConfig(true, 8, 8);
-        if (this.coordinates == null) this.coordinates = new ModuleConfig(true, 8, 30);
-        if (this.keystrokes == null) this.keystrokes = new ModuleConfig(false, 8, 92);
-        if (this.armorStatus == null) this.armorStatus = new ModuleConfig(true, 8, 178);
+        if (this.fps == null) this.fps = new ModuleConfig(true, 10, 10, DEFAULT_SCALE);
+        if (this.coordinates == null) this.coordinates = new ModuleConfig(true, 10, 34, DEFAULT_SCALE);
+        if (this.keystrokes == null) this.keystrokes = new ModuleConfig(false, 10, 96, DEFAULT_SCALE);
+        if (this.armorStatus == null) this.armorStatus = new ModuleConfig(true, 10, 186, DEFAULT_SCALE);
+
+        this.fps.scale = clampScale(this.fps.scale);
+        this.coordinates.scale = clampScale(this.coordinates.scale);
+        this.keystrokes.scale = clampScale(this.keystrokes.scale);
+        this.armorStatus.scale = clampScale(this.armorStatus.scale);
     }
 
     public ModuleConfig module(HudModule id) {
@@ -113,10 +139,10 @@ public final class LeptonHudConfig {
     }
 
     public enum HudModule {
-        FPS("FPS Counter"),
+        FPS("FPS"),
         COORDINATES("Coordinates"),
         KEYSTROKES("Keystrokes"),
-        ARMOR_STATUS("Armor Status");
+        ARMOR_STATUS("Armor");
 
         public final String displayName;
 
