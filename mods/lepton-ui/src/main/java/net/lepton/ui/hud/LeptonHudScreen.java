@@ -10,13 +10,13 @@ import net.minecraft.text.Text;
 import org.lwjgl.glfw.GLFW;
 
 /**
- * Minimal, zero-bloat Right-Shift overlay menu for toggling Lepton QoL HUD modules.
- * Users can drag and corner-scale modules directly behind the card (or in Chat / Pause /
- * Inventory) without needing a separate {@code Edit HUD} mode.
+ * Compact Right-Shift overlay menu exposing all 8 QoL HUD toggles in a clean 2-column grid.
+ * Renders all buttons with pure flat-color rounded geometry (no UV-stretched sprites) and
+ * isolates HUD rendering inside push/pop matrices so buttons never warp or bleed.
  */
 public final class LeptonHudScreen extends Screen {
-    private static final int CARD_W = 248;
-    private static final int CARD_H = 204;
+    private static final int CARD_W = 308;
+    private static final int CARD_H = 212;
 
     private boolean wasLeftDown = true;
     private boolean wasRightShiftDown = true;
@@ -73,10 +73,30 @@ public final class LeptonHudScreen extends Screen {
         // Direct interactive drag & corner-scale layer behind/around the centered settings card.
         LeptonHudInteraction.renderAndInteract(ctx, mc, mouseX, mouseY, overCard);
 
-        // Compact sleek dark-mode settings card.
-        LeptonTheme.drawModernCard(ctx, cx, cy, CARD_W, CARD_H, 0xDE0F131B, LeptonTheme.HUD_CARD_BORDER);
+        // Isolate settings card + buttons inside a clean identity matrix scope.
+        boolean pushed = LeptonTheme.pushScaled(ctx, 0.0f, 0.0f, 1.0f);
+        try {
+            renderSettingsCard(ctx, mc, cx, cy, mouseX, mouseY, leftPressed);
+        } finally {
+            if (pushed) {
+                LeptonTheme.popScaled(ctx);
+            }
+        }
+    }
 
-        // Header
+    private void renderSettingsCard(
+            DrawContext ctx,
+            MinecraftClient mc,
+            int cx,
+            int cy,
+            int mouseX,
+            int mouseY,
+            boolean leftPressed
+    ) {
+        // Card container
+        LeptonTheme.drawModernCard(ctx, cx, cy, CARD_W, CARD_H, 0xE60F131B, LeptonTheme.HUD_CARD_BORDER);
+
+        // Header bar
         ctx.fill(cx + 14, cy + 14, cx + 17, cy + 24, LeptonTheme.ACCENT_CYAN);
         LeptonTheme.drawTextWithShadow(
                 ctx,
@@ -86,105 +106,111 @@ public final class LeptonHudScreen extends Screen {
                 cy + 15,
                 LeptonTheme.TEXT_PRIMARY
         );
+        String hint = "RShift";
         LeptonTheme.drawTextWithShadow(
                 ctx,
                 this.textRenderer,
-                Text.literal("RShift"),
-                cx + CARD_W - 14 - this.textRenderer.getWidth("RShift"),
+                Text.literal(hint),
+                cx + CARD_W - 14 - this.textRenderer.getWidth(hint),
                 cy + 15,
                 LeptonTheme.TEXT_DIM
         );
         ctx.fill(cx + 12, cy + 31, cx + CARD_W - 12, cy + 32, 0x1AFFFFFF);
 
-        // 4 clean QoL module toggle rows
+        // 2-column × 4-row grid for all 8 QoL modules
         LeptonHudConfig cfg = LeptonHudConfig.get();
         HudModule[] modules = HudModule.values();
-        int rowStartY = cy + 39;
+        int padX = 12;
+        int colGap = 6;
+        int rowGap = 5;
+        int colW = (CARD_W - padX * 2 - colGap) / 2;
         int rowH = 26;
-        int rowGap = 4;
+        int gridTopY = cy + 40;
 
         for (int i = 0; i < modules.length; i++) {
             HudModule mod = modules[i];
-            ModuleConfig mcCfg = cfg.module(mod);
-            int rx = cx + 12;
-            int ry = rowStartY + i * (rowH + rowGap);
-            int rw = CARD_W - 24;
-            boolean hovered = hit(rx, ry, rw, rowH, mouseX, mouseY);
+            ModuleConfig mcfg = cfg.module(mod);
+            int col = i % 2;
+            int row = i / 2;
+            int rx = cx + padX + col * (colW + colGap);
+            int ry = gridTopY + row * (rowH + rowGap);
+            boolean hovered = hit(rx, ry, colW, rowH, mouseX, mouseY);
 
-            int fill = hovered ? 0xCC1C222E : 0x8010141C;
+            int fill = hovered ? 0xCC1C222E : 0x8C10141C;
             int border = hovered ? LeptonTheme.HUD_ACCENT_BORDER : LeptonTheme.HUD_CARD_BORDER;
-            LeptonTheme.drawModernCard(ctx, rx, ry, rw, rowH, fill, border);
+            LeptonTheme.drawModernCard(ctx, rx, ry, colW, rowH, fill, border);
 
-            int labelColor = mcCfg.enabled ? LeptonTheme.TEXT_PRIMARY : LeptonTheme.TEXT_MUTED;
+            int labelColor = mcfg.enabled ? LeptonTheme.TEXT_PRIMARY : LeptonTheme.TEXT_MUTED;
             LeptonTheme.drawTextWithShadow(
                     ctx,
                     this.textRenderer,
                     Text.literal(mod.displayName),
-                    rx + 10,
-                    ry + 9,
+                    rx + 9,
+                    ry + (rowH - this.textRenderer.fontHeight) / 2 + 1,
                     labelColor
             );
 
-            // Compact ON / OFF pill
-            int pillW = 34;
+            // Crisp ON / OFF pill
+            int pillW = 30;
             int pillH = 14;
-            int pillX = rx + rw - pillW - 8;
+            int pillX = rx + colW - pillW - 7;
             int pillY = ry + (rowH - pillH) / 2;
-            int pillFill = mcCfg.enabled ? 0xFF142C3E : 0xFF1E222B;
-            int pillBorder = mcCfg.enabled ? LeptonTheme.HUD_ACCENT_BORDER : LeptonTheme.HUD_CARD_BORDER;
-            int pillFg = mcCfg.enabled ? LeptonTheme.ACCENT_CYAN : LeptonTheme.TEXT_DIM;
+            int pillFill = mcfg.enabled ? 0xFF142C3E : 0xFF1E222B;
+            int pillBorder = mcfg.enabled ? LeptonTheme.HUD_ACCENT_BORDER : LeptonTheme.HUD_CARD_BORDER;
+            int pillFg = mcfg.enabled ? LeptonTheme.ACCENT_CYAN : LeptonTheme.TEXT_DIM;
             LeptonTheme.drawModernCard(ctx, pillX, pillY, pillW, pillH, pillFill, pillBorder);
             LeptonTheme.drawCenteredTextWithShadow(
                     ctx,
                     this.textRenderer,
-                    Text.literal(mcCfg.enabled ? "ON" : "OFF"),
+                    Text.literal(mcfg.enabled ? "ON" : "OFF"),
                     pillX + pillW / 2,
-                    pillY + 3,
+                    pillY + (pillH - this.textRenderer.fontHeight) / 2 + 1,
                     pillFg
             );
 
             if (leftPressed && hovered) {
-                mcCfg.enabled = !mcCfg.enabled;
+                mcfg.enabled = !mcfg.enabled;
                 cfg.save();
             }
         }
 
-        // Subtle inline drag/scale hint
+        // Subtle helper text (clarifies Reset restores FPS-only defaults)
         LeptonTheme.drawCenteredTextWithShadow(
                 ctx,
                 this.textRenderer,
-                Text.literal("Drag boxes or corners directly to move/scale"),
+                Text.literal("Drag modules or corners directly  \u2022  Reset = FPS only"),
                 cx + CARD_W / 2,
                 cy + CARD_H - 46,
                 LeptonTheme.TEXT_DIM
         );
 
-        // Action row: [Reset] [Done]
+        // Clean fixed-height footer toolbar: [Reset]  [Done] (pure vector fills, zero UV sprites)
         int btnY = cy + CARD_H - 32;
         int btnH = 22;
-        int gap = 8;
-        int btnW = (CARD_W - 24 - gap) / 2;
-        int resetX = cx + 12;
-        int doneX = resetX + btnW + gap;
+        int btnGap = 8;
+        int btnW = (CARD_W - padX * 2 - btnGap) / 2;
+        int resetX = cx + padX;
+        int doneX = resetX + btnW + btnGap;
+        int doneW = CARD_W - padX * 2 - btnW - btnGap;
 
-        if (drawActionButton(ctx, resetX, btnY, btnW, btnH, "Reset", false, mouseX, mouseY) && leftPressed) {
-            cfg.resetPositions();
+        if (drawToolbarButton(ctx, resetX, btnY, btnW, btnH, "Reset", false, mouseX, mouseY) && leftPressed) {
+            cfg.resetDefaults();
             return;
         }
-        if (drawActionButton(ctx, doneX, btnY, CARD_W - 24 - btnW - gap, btnH, "Done", true, mouseX, mouseY) && leftPressed) {
+        if (drawToolbarButton(ctx, doneX, btnY, doneW, btnH, "Done", true, mouseX, mouseY) && leftPressed) {
             cfg.save();
             mc.setScreen(null);
         }
     }
 
-    private boolean drawActionButton(
+    private boolean drawToolbarButton(
             DrawContext ctx,
             int x,
             int y,
             int w,
             int h,
             String label,
-            boolean accent,
+            boolean primary,
             int mouseX,
             int mouseY
     ) {
@@ -192,18 +218,18 @@ public final class LeptonHudScreen extends Screen {
         int fill;
         int border;
         int fg;
-        if (accent) {
-            fill = hovered ? 0xFF7DD3FC : LeptonTheme.ACCENT_CYAN;
-            border = LeptonTheme.ACCENT_CYAN;
+        if (primary) {
+            fill = hovered ? 0xFF7DD3FC : 0xFF38BDF8;
+            border = hovered ? 0xFFBAE6FD : 0xFF0EA5E9;
             fg = 0xFF0A0E14;
         } else {
-            fill = hovered ? 0xCC262E3E : 0x991C222E;
+            fill = hovered ? 0xCC262E3E : 0xB31C222E;
             border = hovered ? LeptonTheme.HUD_ACCENT_BORDER : LeptonTheme.HUD_CARD_BORDER;
             fg = LeptonTheme.TEXT_PRIMARY;
         }
         LeptonTheme.drawModernCard(ctx, x, y, w, h, fill, border);
-        int ty = y + (h - this.textRenderer.fontHeight) / 2 + 1;
-        LeptonTheme.drawCenteredTextWithShadow(ctx, this.textRenderer, Text.literal(label), x + w / 2, ty, fg);
+        int textY = y + (h - this.textRenderer.fontHeight) / 2 + 1;
+        LeptonTheme.drawCenteredTextWithShadow(ctx, this.textRenderer, Text.literal(label), x + w / 2, textY, fg);
         return hovered;
     }
 

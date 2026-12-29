@@ -49,6 +49,7 @@ public abstract class InGameHudMixin {
         }
 
         if (mc.currentScreen == null && mc.player != null && !mc.options.hudHidden) {
+            LeptonHudRenderer.sampleClicks(mc);
             LeptonHudRenderer.renderAll(ctx, mc, false, null);
         }
     }

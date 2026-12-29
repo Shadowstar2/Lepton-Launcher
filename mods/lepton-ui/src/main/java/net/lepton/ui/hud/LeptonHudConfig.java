@@ -12,6 +12,7 @@ import java.nio.file.Path;
 /**
  * Persistent JSON configuration for the Lepton QoL HUD overlay (`config/lepton-ui.json`).
  * Stores per-module visibility, screen position, and scale factor.
+ * Only {@link HudModule#FPS} is enabled by default on first launch or reset.
  */
 public final class LeptonHudConfig {
     public static final float MIN_SCALE = 0.5f;
@@ -37,10 +38,15 @@ public final class LeptonHudConfig {
         }
     }
 
+    // Only FPS is enabled by default on fresh configs.
     public ModuleConfig fps = new ModuleConfig(true, 10, 10, DEFAULT_SCALE);
-    public ModuleConfig coordinates = new ModuleConfig(true, 10, 34, DEFAULT_SCALE);
-    public ModuleConfig keystrokes = new ModuleConfig(false, 10, 96, DEFAULT_SCALE);
-    public ModuleConfig armorStatus = new ModuleConfig(true, 10, 186, DEFAULT_SCALE);
+    public ModuleConfig saturation = new ModuleConfig(false, 10, 34, DEFAULT_SCALE);
+    public ModuleConfig potionEffects = new ModuleConfig(false, 10, 66, DEFAULT_SCALE);
+    public ModuleConfig ping = new ModuleConfig(false, 10, 106, DEFAULT_SCALE);
+    public ModuleConfig cps = new ModuleConfig(false, 10, 130, DEFAULT_SCALE);
+    public ModuleConfig coordinates = new ModuleConfig(false, 10, 154, DEFAULT_SCALE);
+    public ModuleConfig keystrokes = new ModuleConfig(false, 10, 218, DEFAULT_SCALE);
+    public ModuleConfig armorStatus = new ModuleConfig(false, 10, 306, DEFAULT_SCALE);
 
     public static float clampScale(float raw) {
         if (Float.isNaN(raw) || Float.isInfinite(raw) || raw <= 0.0f) {
@@ -95,34 +101,34 @@ public final class LeptonHudConfig {
         }
     }
 
-    /** Restores default position and scale (`1.0×`) for all modules and persists immediately. */
-    public void resetPositions() {
-        ensureDefaults();
-        this.fps.x = 10;
-        this.fps.y = 10;
-        this.fps.scale = DEFAULT_SCALE;
-
-        this.coordinates.x = 10;
-        this.coordinates.y = 34;
-        this.coordinates.scale = DEFAULT_SCALE;
-
-        this.keystrokes.x = 10;
-        this.keystrokes.y = 96;
-        this.keystrokes.scale = DEFAULT_SCALE;
-
-        this.armorStatus.x = 10;
-        this.armorStatus.y = 186;
-        this.armorStatus.scale = DEFAULT_SCALE;
+    /** Restores default positions, `scale = 1.0`, and `FPS`-only enabled defaults. */
+    public void resetDefaults() {
+        this.fps = new ModuleConfig(true, 10, 10, DEFAULT_SCALE);
+        this.saturation = new ModuleConfig(false, 10, 34, DEFAULT_SCALE);
+        this.potionEffects = new ModuleConfig(false, 10, 66, DEFAULT_SCALE);
+        this.ping = new ModuleConfig(false, 10, 106, DEFAULT_SCALE);
+        this.cps = new ModuleConfig(false, 10, 130, DEFAULT_SCALE);
+        this.coordinates = new ModuleConfig(false, 10, 154, DEFAULT_SCALE);
+        this.keystrokes = new ModuleConfig(false, 10, 218, DEFAULT_SCALE);
+        this.armorStatus = new ModuleConfig(false, 10, 306, DEFAULT_SCALE);
         save();
     }
 
     public void ensureDefaults() {
         if (this.fps == null) this.fps = new ModuleConfig(true, 10, 10, DEFAULT_SCALE);
-        if (this.coordinates == null) this.coordinates = new ModuleConfig(true, 10, 34, DEFAULT_SCALE);
-        if (this.keystrokes == null) this.keystrokes = new ModuleConfig(false, 10, 96, DEFAULT_SCALE);
-        if (this.armorStatus == null) this.armorStatus = new ModuleConfig(true, 10, 186, DEFAULT_SCALE);
+        if (this.saturation == null) this.saturation = new ModuleConfig(false, 10, 34, DEFAULT_SCALE);
+        if (this.potionEffects == null) this.potionEffects = new ModuleConfig(false, 10, 66, DEFAULT_SCALE);
+        if (this.ping == null) this.ping = new ModuleConfig(false, 10, 106, DEFAULT_SCALE);
+        if (this.cps == null) this.cps = new ModuleConfig(false, 10, 130, DEFAULT_SCALE);
+        if (this.coordinates == null) this.coordinates = new ModuleConfig(false, 10, 154, DEFAULT_SCALE);
+        if (this.keystrokes == null) this.keystrokes = new ModuleConfig(false, 10, 218, DEFAULT_SCALE);
+        if (this.armorStatus == null) this.armorStatus = new ModuleConfig(false, 10, 306, DEFAULT_SCALE);
 
         this.fps.scale = clampScale(this.fps.scale);
+        this.saturation.scale = clampScale(this.saturation.scale);
+        this.potionEffects.scale = clampScale(this.potionEffects.scale);
+        this.ping.scale = clampScale(this.ping.scale);
+        this.cps.scale = clampScale(this.cps.scale);
         this.coordinates.scale = clampScale(this.coordinates.scale);
         this.keystrokes.scale = clampScale(this.keystrokes.scale);
         this.armorStatus.scale = clampScale(this.armorStatus.scale);
@@ -132,6 +138,10 @@ public final class LeptonHudConfig {
         ensureDefaults();
         return switch (id) {
             case FPS -> this.fps;
+            case SATURATION -> this.saturation;
+            case POTION_EFFECTS -> this.potionEffects;
+            case PING -> this.ping;
+            case CPS -> this.cps;
             case COORDINATES -> this.coordinates;
             case KEYSTROKES -> this.keystrokes;
             case ARMOR_STATUS -> this.armorStatus;
@@ -140,6 +150,10 @@ public final class LeptonHudConfig {
 
     public enum HudModule {
         FPS("FPS"),
+        SATURATION("Saturation"),
+        POTION_EFFECTS("Potion Effects"),
+        PING("Ping"),
+        CPS("CPS"),
         COORDINATES("Coordinates"),
         KEYSTROKES("Keystrokes"),
         ARMOR_STATUS("Armor");
