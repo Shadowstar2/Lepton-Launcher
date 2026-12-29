@@ -6,15 +6,15 @@ import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.ChatScreen;
 import net.minecraft.client.gui.screen.GameMenuScreen;
 import net.minecraft.client.gui.screen.Screen;
-import net.minecraft.client.gui.screen.ingame.InventoryScreen;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Enables direct drag-to-move and diagonal corner-to-scale on HUD modules whenever the
- * cursor is free inside Chat, Pause, or Inventory without requiring an {@code Edit HUD} mode.
+ * Enables direct drag-to-move and diagonal corner-to-scale on HUD modules inside
+ * Chat and Pause screens only. Inventory renders HUD modules passively in the background
+ * via {@link InGameHudMixin} so they are never editable or drawn on top of items/menus.
  */
 @Mixin(Screen.class)
 public abstract class ScreenMixin {
@@ -27,10 +27,7 @@ public abstract class ScreenMixin {
             CallbackInfo ci
     ) {
         Object self = this;
-        boolean supported = self instanceof ChatScreen
-                || self instanceof GameMenuScreen
-                || self instanceof InventoryScreen;
-        if (!supported) {
+        if (!(self instanceof ChatScreen) && !(self instanceof GameMenuScreen)) {
             return;
         }
         MinecraftClient mc = MinecraftClient.getInstance();
@@ -40,14 +37,6 @@ public abstract class ScreenMixin {
         if (mc.mouse != null && mc.mouse.isCursorLocked()) {
             return;
         }
-        // Don't intercept drags while the player is holding an item stack in their inventory.
-        boolean holdingItem = false;
-        if (self instanceof InventoryScreen inv) {
-            try {
-                holdingItem = !inv.getScreenHandler().getCursorStack().isEmpty();
-            } catch (Throwable ignored) {
-            }
-        }
-        LeptonHudInteraction.renderAndInteract(ctx, mc, mouseX, mouseY, holdingItem);
+        LeptonHudInteraction.renderAndInteract(ctx, mc, mouseX, mouseY, false);
     }
 }

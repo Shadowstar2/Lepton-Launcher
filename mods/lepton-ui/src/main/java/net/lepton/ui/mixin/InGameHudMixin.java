@@ -6,6 +6,7 @@ import net.lepton.ui.hud.LeptonHudScreen;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.hud.InGameHud;
+import net.minecraft.client.gui.screen.ingame.InventoryScreen;
 import net.minecraft.client.render.RenderTickCounter;
 import org.lwjgl.glfw.GLFW;
 import org.spongepowered.asm.mixin.Mixin;
@@ -52,8 +53,11 @@ public abstract class InGameHudMixin {
 
         FreelookController.update(mc);
 
-        if (mc.currentScreen == null && mc.player != null && !mc.options.hudHidden) {
-            LeptonHudRenderer.sampleClicks(mc);
+        if (mc.player != null && !mc.options.hudHidden
+                && (mc.currentScreen == null || mc.currentScreen instanceof InventoryScreen)) {
+            if (mc.currentScreen == null) {
+                LeptonHudRenderer.sampleClicks(mc);
+            }
             LeptonHudRenderer.renderAll(ctx, mc, false, null);
         }
     }
