@@ -60,6 +60,13 @@ Lepton Launcher is an independent, unofficial project and is **not** affiliated 
 
 Minecraft is a trademark of Mojang AB. All other trademarks and copyrights belong to their respective owners.
 
-## License
+## License & Branding
 
-MIT
+The source code in this repository is licensed under the [MIT License](LICENSE).
+
+**Branding & Assets Exception:**  
+The MIT License applies strictly to the source code. The **Lepton Launcher** name, logo, icons, and visual branding assets are **All Rights Reserved** and are **not** covered by the MIT License.
+
+If you fork or redistribute modified versions of this project:
+- You must replace the project name, logos, and branding with your own.
+- You are **not** authorized to reuse the official Lepton Launcher Microsoft Entra OAuth Client ID (`1ddd72bd-4e17-44cc-b5e2-c7e4a56c70e6`); register and use your own AppID through the official [Minecraft AppID review process](https://aka.ms/mce-reviewappid).
