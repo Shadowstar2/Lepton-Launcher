@@ -15,7 +15,7 @@ import org.lwjgl.glfw.GLFW;
  * isolates HUD rendering inside push/pop matrices so buttons never warp or bleed.
  */
 public final class LeptonHudScreen extends Screen {
-    private static final int CARD_W = 308;
+    private static final int CARD_W = 332;
     private static final int CARD_H = 256;
 
     // Pollable digit keys (top row + numpad) for typing Tab List Scale without TextFieldWidget/charTyped.
@@ -185,11 +185,33 @@ public final class LeptonHudScreen extends Screen {
                     labelColor
             );
 
-            // Crisp ON / OFF pill
-            int pillW = 30;
+            // Crisp ON / OFF pill + compact BG background toggle chip
+            int pillW = 28;
             int pillH = 14;
-            int pillX = rx + colW - pillW - 7;
+            int pillX = rx + colW - pillW - 6;
             int pillY = ry + (rowH - pillH) / 2;
+
+            int bgW = 20;
+            int bgH = 14;
+            int bgX = pillX - bgW - 3;
+            int bgY = pillY;
+            boolean bgHover = hit(bgX, bgY, bgW, bgH, mouseX, mouseY);
+
+            int bgFill = mcfg.showBackground ? 0xFF1E2A3A : (bgHover ? 0xCC1C222E : 0xFF10131A);
+            int bgBorder = bgHover
+                    ? LeptonTheme.ACCENT_CYAN
+                    : (mcfg.showBackground ? 0x8038BDF8 : LeptonTheme.HUD_CARD_BORDER);
+            int bgFg = mcfg.showBackground ? LeptonTheme.TEXT_PRIMARY : LeptonTheme.TEXT_DIM;
+            LeptonTheme.drawModernCard(ctx, bgX, bgY, bgW, bgH, bgFill, bgBorder);
+            LeptonTheme.drawCenteredTextWithShadow(
+                    ctx,
+                    this.textRenderer,
+                    Text.literal("BG"),
+                    bgX + bgW / 2,
+                    bgY + (bgH - this.textRenderer.fontHeight) / 2 + 1,
+                    bgFg
+            );
+
             int pillFill = mcfg.enabled ? 0xFF142C3E : 0xFF1E222B;
             int pillBorder = mcfg.enabled ? LeptonTheme.HUD_ACCENT_BORDER : LeptonTheme.HUD_CARD_BORDER;
             int pillFg = mcfg.enabled ? LeptonTheme.ACCENT_CYAN : LeptonTheme.TEXT_DIM;
@@ -204,7 +226,11 @@ public final class LeptonHudScreen extends Screen {
             );
 
             if (leftPressed && hovered) {
-                mcfg.enabled = !mcfg.enabled;
+                if (bgHover) {
+                    mcfg.showBackground = !mcfg.showBackground;
+                } else {
+                    mcfg.enabled = !mcfg.enabled;
+                }
                 cfg.save();
             }
         }
@@ -216,11 +242,11 @@ public final class LeptonHudScreen extends Screen {
         int tabRowH = 38;
         renderTabScaleControl(ctx, mc, cfg, tabRowX, tabRowY, tabRowW, tabRowH, mouseX, mouseY, leftPressed, leftDown, leftReleased, shiftHeld);
 
-        // Subtle inline helper text (clarifies Reset restores FPS-only defaults)
+        // Subtle inline helper text (clarifies BG chip and Reset defaults)
         LeptonTheme.drawCenteredTextWithShadow(
                 ctx,
                 this.textRenderer,
-                Text.literal("Drag modules or corners directly  \u2022  Reset = FPS only"),
+                Text.literal("BG = dark card background  \u2022  Reset = FPS only"),
                 cx + CARD_W / 2,
                 cy + CARD_H - 46,
                 LeptonTheme.TEXT_DIM

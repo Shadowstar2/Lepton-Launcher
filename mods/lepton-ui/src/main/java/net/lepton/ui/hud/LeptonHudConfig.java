@@ -30,6 +30,7 @@ public final class LeptonHudConfig {
         public int x;
         public int y;
         public float scale = DEFAULT_SCALE;
+        public boolean showBackground = true;
 
         public ModuleConfig() {}
 
@@ -38,6 +39,7 @@ public final class LeptonHudConfig {
             this.x = x;
             this.y = y;
             this.scale = clampScale(scale);
+            this.showBackground = true;
         }
     }
 

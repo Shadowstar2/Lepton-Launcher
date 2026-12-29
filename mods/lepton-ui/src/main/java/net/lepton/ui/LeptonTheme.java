@@ -5,10 +5,12 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.text.Text;
+import net.minecraft.util.Identifier;
 
 import java.lang.reflect.Method;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.Function;
 
 /**
  * Shared Lepton Launcher dark-mode palette, rounded drawing helpers, and
@@ -53,6 +55,12 @@ public final class LeptonTheme {
     // (returns double on 1.21.4 vs int on 1.21.6+ / 1.21.11+).
     private static volatile boolean scaleFactorResolved = false;
     private static volatile Method getScaleFactorMethod = null;
+
+    // Cached cross-version DrawContext.drawTexture() helper
+    // (Function<Identifier, RenderLayer> on 1.21.2–1.21.5 vs RenderPipeline on 1.21.6+/1.21.11+).
+    private static volatile boolean drawTexResolved = false;
+    private static volatile Method drawTexMethod = null;
+    private static volatile Object drawTexLayerArg = null;
 
     // Cached cross-version DrawContext.getMatrices() scaling helpers
     // (MatrixStack on 1.21.4–1.21.5 vs org.joml.Matrix3x2fStack on 1.21.6+/1.21.11+).
@@ -113,20 +121,29 @@ public final class LeptonTheme {
             int borderColor
     ) {
         if (width < 6 || height < 6) {
-            ctx.fill(x, y, x + width, y + height, fillColor);
+            if ((fillColor >>> 24) != 0) {
+                ctx.fill(x, y, x + width, y + height, fillColor);
+            }
             return;
         }
         int x2 = x + width;
         int y2 = y + height;
 
         // Soft interior fill (3px corner trim for clean ~4px rounded silhouette).
-        ctx.fill(x + 3, y, x2 - 3, y2, fillColor);
-        ctx.fill(x + 2, y + 1, x + 3, y2 - 1, fillColor);
-        ctx.fill(x2 - 3, y + 1, x2 - 2, y2 - 1, fillColor);
-        ctx.fill(x + 1, y + 2, x + 2, y2 - 2, fillColor);
-        ctx.fill(x2 - 2, y + 2, x2 - 1, y2 - 2, fillColor);
-        ctx.fill(x, y + 3, x + 1, y2 - 3, fillColor);
-        ctx.fill(x2 - 1, y + 3, x2, y2 - 3, fillColor);
+        if ((fillColor >>> 24) != 0) {
+            ctx.fill(x + 3, y, x2 - 3, y2, fillColor);
+            ctx.fill(x + 2, y + 1, x + 3, y2 - 1, fillColor);
+            ctx.fill(x2 - 3, y + 1, x2 - 2, y2 - 1, fillColor);
+            ctx.fill(x + 1, y + 2, x + 2, y2 - 2, fillColor);
+            ctx.fill(x2 - 2, y + 2, x2 - 1, y2 - 2, fillColor);
+            ctx.fill(x, y + 3, x + 1, y2 - 3, fillColor);
+            ctx.fill(x2 - 1, y + 3, x2, y2 - 3, fillColor);
+        }
+
+        // Skip border draws when fully transparent.
+        if ((borderColor >>> 24) == 0) {
+            return;
+        }
 
         // Straight 1px hairline edges.
         ctx.fill(x + 3, y, x2 - 3, y + 1, borderColor);
@@ -402,5 +419,101 @@ public final class LeptonTheme {
                 return;
             }
         }
+    }
+
+    /**
+     * Cross-version full-texture draw helper (scaled cleanly to {@code w x h}).
+     * Supports both {@code RenderPipeline} (1.21.6+ / 1.21.11+) and
+     * {@code Function<Identifier, RenderLayer>} (1.21.2–1.21.5).
+     * Returns {@code true} when invoked successfully.
+     */
+    public static boolean drawTexture(DrawContext ctx, Identifier id, int x, int y, int w, int h) {
+        if (ctx == null || id == null) {
+            return false;
+        }
+        if (!drawTexResolved) {
+            resolveDrawTextureMethod();
+        }
+        if (drawTexMethod != null && drawTexLayerArg != null) {
+            try {
+                drawTexMethod.invoke(ctx, drawTexLayerArg, id, x, y, 0.0f, 0.0f, w, h, w, h);
+                return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static synchronized void resolveDrawTextureMethod() {
+        if (drawTexResolved) {
+            return;
+        }
+        drawTexResolved = true;
+        var resolver = FabricLoader.getInstance().getMappingResolver();
+
+        // Path A: 1.21.6+ / 1.21.11+ RenderPipelines.GUI_TEXTURED (class_10799 / field_56883).
+        try {
+            String mappedPipelines = resolver.mapClassName("intermediary", "net.minecraft.class_10799");
+            Class<?> pipelines = Class.forName(mappedPipelines);
+            String mappedField = resolver.mapFieldName(
+                    "intermediary",
+                    "net.minecraft.class_10799",
+                    "field_56883",
+                    "Lcom/mojang/blaze3d/pipeline/RenderPipeline;"
+            );
+            Object guiTextured = pipelines.getField(mappedField).get(null);
+            for (Method m : DrawContext.class.getMethods()) {
+                if (m.getParameterCount() == 10 && matchesDrawTexTail(m.getParameterTypes())) {
+                    if (m.getParameterTypes()[0].isInstance(guiTextured)) {
+                        drawTexMethod = m;
+                        drawTexLayerArg = guiTextured;
+                        return;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // Path B: 1.21.2–1.21.5 Function<Identifier, RenderLayer> (class_1921 / method_62277).
+        try {
+            String mappedRl = resolver.mapClassName("intermediary", "net.minecraft.class_1921");
+            Class<?> rl = Class.forName(mappedRl);
+            String mappedMethod = resolver.mapMethodName(
+                    "intermediary",
+                    "net.minecraft.class_1921",
+                    "method_62277",
+                    "(Lnet/minecraft/class_2960;)Lnet/minecraft/class_1921;"
+            );
+            Method getGui = rl.getMethod(mappedMethod, Identifier.class);
+            Function<Identifier, Object> fn = id -> {
+                try {
+                    return getGui.invoke(null, id);
+                } catch (Throwable t) {
+                    return null;
+                }
+            };
+            for (Method m : DrawContext.class.getMethods()) {
+                if (m.getParameterCount() == 10 && matchesDrawTexTail(m.getParameterTypes())) {
+                    if (Function.class.isAssignableFrom(m.getParameterTypes()[0])) {
+                        drawTexMethod = m;
+                        drawTexLayerArg = fn;
+                        return;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean matchesDrawTexTail(Class<?>[] p) {
+        return p[1] == Identifier.class
+                && p[2] == int.class
+                && p[3] == int.class
+                && p[4] == float.class
+                && p[5] == float.class
+                && p[6] == int.class
+                && p[7] == int.class
+                && p[8] == int.class
+                && p[9] == int.class;
     }
 }
