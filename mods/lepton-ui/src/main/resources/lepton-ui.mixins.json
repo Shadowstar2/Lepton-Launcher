@@ -7,7 +7,8 @@
     "TitleScreenMixin",
     "InGameHudMixin",
     "ScreenMixin",
-    "StatusEffectsDisplayMixin"
+    "StatusEffectsDisplayMixin",
+    "PlayerListHudMixin"
   ],
   "injectors": {
     "defaultRequire": 1

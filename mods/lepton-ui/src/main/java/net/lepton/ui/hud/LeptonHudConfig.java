@@ -48,6 +48,27 @@ public final class LeptonHudConfig {
     public ModuleConfig coordinates = new ModuleConfig(false, 10, 154, DEFAULT_SCALE);
     public ModuleConfig keystrokes = new ModuleConfig(false, 10, 218, DEFAULT_SCALE);
     public ModuleConfig armorStatus = new ModuleConfig(false, 10, 306, DEFAULT_SCALE);
+    /// Tab list scale factor (`0.0` = auto-scale smoothly based on GUI scale; otherwise `0.4`..=`1.2`).
+    public float tabListScale = 0.0f;
+
+    public static float clampTabScale(float raw) {
+        if (Float.isNaN(raw) || Float.isInfinite(raw) || raw <= 0.0f) {
+            return 0.0f;
+        }
+        return Math.max(0.4f, Math.min(1.2f, raw));
+    }
+
+    /** Computes the effective Tab list scale for the active GUI scale factor. */
+    public float effectiveTabScale(double guiScale) {
+        float cfgScale = clampTabScale(this.tabListScale);
+        if (cfgScale > 0.0f) {
+            return cfgScale;
+        }
+        if (guiScale >= 4.0) return 0.60f;
+        if (guiScale >= 3.0) return 0.70f;
+        if (guiScale >= 2.0) return 0.85f;
+        return 1.0f;
+    }
 
     public static float clampScale(float raw) {
         if (Float.isNaN(raw) || Float.isInfinite(raw) || raw <= 0.0f) {
@@ -112,6 +133,7 @@ public final class LeptonHudConfig {
         this.coordinates = new ModuleConfig(false, 10, 154, DEFAULT_SCALE);
         this.keystrokes = new ModuleConfig(false, 10, 218, DEFAULT_SCALE);
         this.armorStatus = new ModuleConfig(false, 10, 306, DEFAULT_SCALE);
+        this.tabListScale = 0.0f;
         save();
     }
 
@@ -133,6 +155,7 @@ public final class LeptonHudConfig {
         this.coordinates.scale = clampScale(this.coordinates.scale);
         this.keystrokes.scale = clampScale(this.keystrokes.scale);
         this.armorStatus.scale = clampScale(this.armorStatus.scale);
+        this.tabListScale = clampTabScale(this.tabListScale);
     }
 
     public ModuleConfig module(HudModule id) {

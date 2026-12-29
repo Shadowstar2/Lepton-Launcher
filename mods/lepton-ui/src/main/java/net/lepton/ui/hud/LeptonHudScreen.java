@@ -16,7 +16,8 @@ import org.lwjgl.glfw.GLFW;
  */
 public final class LeptonHudScreen extends Screen {
     private static final int CARD_W = 308;
-    private static final int CARD_H = 212;
+    private static final int CARD_H = 240;
+    private static final float[] TAB_SCALE_PRESETS = {0.0f, 1.0f, 0.85f, 0.70f, 0.60f, 0.50f};
 
     private boolean wasLeftDown = true;
     private boolean wasRightShiftDown = true;
@@ -174,7 +175,46 @@ public final class LeptonHudScreen extends Screen {
             }
         }
 
-        // Subtle helper text (clarifies Reset restores FPS-only defaults)
+        // Compact Tab List Scale cycle row
+        int tabRowY = gridTopY + 4 * (rowH + rowGap) + 2;
+        int tabRowW = CARD_W - padX * 2;
+        int tabRowX = cx + padX;
+        boolean tabHover = hit(tabRowX, tabRowY, tabRowW, 22, mouseX, mouseY);
+        int tabFill = tabHover ? 0xCC1C222E : 0x8C10141C;
+        int tabBorder = tabHover ? LeptonTheme.HUD_ACCENT_BORDER : LeptonTheme.HUD_CARD_BORDER;
+        LeptonTheme.drawModernCard(ctx, tabRowX, tabRowY, tabRowW, 22, tabFill, tabBorder);
+        LeptonTheme.drawTextWithShadow(
+                ctx,
+                this.textRenderer,
+                Text.literal("Tab List Scale"),
+                tabRowX + 9,
+                tabRowY + (22 - this.textRenderer.fontHeight) / 2 + 1,
+                LeptonTheme.TEXT_PRIMARY
+        );
+        String tabVal = cfg.tabListScale <= 0.0f
+                ? String.format("Auto (%d%%)", Math.round(cfg.effectiveTabScale(mc.getWindow().getScaleFactor()) * 100.0f))
+                : String.format("%d%%", Math.round(cfg.tabListScale * 100.0f));
+        LeptonTheme.drawTextWithShadow(
+                ctx,
+                this.textRenderer,
+                Text.literal(tabVal),
+                tabRowX + tabRowW - 9 - this.textRenderer.getWidth(tabVal),
+                tabRowY + (22 - this.textRenderer.fontHeight) / 2 + 1,
+                LeptonTheme.ACCENT_CYAN
+        );
+        if (leftPressed && tabHover) {
+            int nextIdx = 0;
+            for (int i = 0; i < TAB_SCALE_PRESETS.length; i++) {
+                if (Math.abs(TAB_SCALE_PRESETS[i] - cfg.tabListScale) < 0.02f) {
+                    nextIdx = (i + 1) % TAB_SCALE_PRESETS.length;
+                    break;
+                }
+            }
+            cfg.tabListScale = TAB_SCALE_PRESETS[nextIdx];
+            cfg.save();
+        }
+
+        // Subtle inline helper text (clarifies Reset restores FPS-only defaults)
         LeptonTheme.drawCenteredTextWithShadow(
                 ctx,
                 this.textRenderer,
