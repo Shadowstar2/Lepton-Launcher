@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 /// Default Azure Entra ID public client ID for Lepton Launcher (no client secret).
 pub const DEFAULT_MSA_CLIENT_ID: &str = "1ddd72bd-4e17-44cc-b5e2-c7e4a56c70e6";
 
+/// Discord Application ID for optional Rich Presence over local IPC.
+pub const DISCORD_APP_ID: &str = "1587558153313329275";
+
 /// Registered public client redirect URI for optional loopback PKCE flow.
 pub const MSA_REDIRECT_URI: &str = "http://localhost";
 
@@ -61,6 +64,13 @@ pub struct LauncherConfig {
     pub global_ram_mb: Option<u64>,
     pub danger_zone: DangerZoneConfig,
     pub close_on_launch: bool,
+    /// Optional Discord Rich Presence over local IPC (default `true`).
+    #[serde(default = "default_true")]
+    pub discord_rpc_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for LauncherConfig {
@@ -73,6 +83,7 @@ impl Default for LauncherConfig {
             global_ram_mb: None,
             danger_zone: DangerZoneConfig::default(),
             close_on_launch: true,
+            discord_rpc_enabled: true,
         }
     }
 }

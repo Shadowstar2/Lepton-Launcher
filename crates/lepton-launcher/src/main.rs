@@ -1,4 +1,5 @@
 mod app;
+mod discord_rpc;
 mod theme;
 
 use app::LeptonApp;

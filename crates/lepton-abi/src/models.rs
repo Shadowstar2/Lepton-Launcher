@@ -311,6 +311,8 @@ pub struct LaunchSpec {
     pub instance_id: String,
     pub instance_name: String,
     pub mc_version: String,
+    #[serde(default)]
+    pub loader: ModLoader,
     pub fabric_loader_version: Option<String>,
     pub game_dir: String,
     pub logs_dir: String,
@@ -321,6 +323,8 @@ pub struct LaunchSpec {
     pub player_name: String,
     pub player_uuid: Uuid,
     pub auth_mode: AuthMode,
+    #[serde(default)]
+    pub discord_rpc_enabled: bool,
 }
 
 /// Structured summary written by `lepton-daemon` when the JVM exits.

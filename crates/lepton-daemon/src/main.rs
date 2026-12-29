@@ -5,7 +5,8 @@
 //! `--watch-pid`), monitors the Minecraft JVM PID, captures crash logs to disk,
 //! and exits cleanly when the game closes.
 
-use lepton_abi::{CrashReportSummary, LaunchSpec};
+use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
+use lepton_abi::{CrashReportSummary, LaunchSpec, DISCORD_APP_ID};
 use lepton_ipc::{
     read_message, write_message, DaemonCommand, DaemonEvent, IpcCommandEnvelope, IpcEventEnvelope,
 };
@@ -14,11 +15,10 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(not(windows))]
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_TAIL_LINES: usize = 250;
 
@@ -211,6 +211,23 @@ fn launch_and_supervise(spec: &LaunchSpec, daemon_pid: u32) -> Result<CrashRepor
         instance_name: spec.instance_name.clone(),
     });
 
+    // Optional silent Discord Rich Presence thread while the JVM is active.
+    let rpc_stop = Arc::new(AtomicBool::new(false));
+    let rpc_thread = if spec.discord_rpc_enabled {
+        let stop = Arc::clone(&rpc_stop);
+        let details = format!(
+            "Playing Minecraft {} {}",
+            spec.mc_version,
+            spec.loader.display_name()
+        );
+        let start_ts = (started_at as i64).saturating_mul(1000);
+        Some(thread::spawn(move || {
+            run_playing_presence(stop, &details, start_ts);
+        }))
+    } else {
+        None
+    };
+
     let stdout_thread = child.stdout.take().map(|pipe| {
         let log_writer = Arc::clone(&log_writer);
         let tail_buf = Arc::clone(&tail_buf);
@@ -227,6 +244,11 @@ fn launch_and_supervise(spec: &LaunchSpec, daemon_pid: u32) -> Result<CrashRepor
         .wait()
         .map_err(|e| format!("Failed waiting for JVM PID {jvm_pid}: {e}"))?;
     let ended_at = now_unix_secs();
+
+    rpc_stop.store(true, Ordering::SeqCst);
+    if let Some(h) = rpc_thread {
+        let _ = h.join();
+    }
 
     if let Some(h) = stdout_thread {
         let _ = h.join();
@@ -273,6 +295,42 @@ fn launch_and_supervise(spec: &LaunchSpec, daemon_pid: u32) -> Result<CrashRepor
     };
     let _ = write_exit_summary(&logs_dir, &summary);
     Ok(summary)
+}
+
+fn run_playing_presence(stop: Arc<AtomicBool>, details: &str, started_at: i64) {
+    let mut client = DiscordIpcClient::new(DISCORD_APP_ID);
+    let mut connected = false;
+    let mut next_retry = Instant::now();
+
+    while !stop.load(Ordering::SeqCst) {
+        if !connected && Instant::now() >= next_retry {
+            if client.connect().is_ok() {
+                let payload = activity::Activity::new()
+                    .details(details)
+                    .state("Lepton Launcher")
+                    .timestamps(activity::Timestamps::new().start(started_at))
+                    .assets(
+                        activity::Assets::new()
+                            .large_image("lepton_logo")
+                            .large_text("Lepton Launcher"),
+                    );
+                if client.set_activity(payload).is_ok() {
+                    connected = true;
+                } else {
+                    let _ = client.close();
+                    next_retry = Instant::now() + Duration::from_secs(10);
+                }
+            } else {
+                next_retry = Instant::now() + Duration::from_secs(10);
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    if connected {
+        let _ = client.clear_activity();
+        let _ = client.close();
+    }
 }
 
 fn pump_stream<R: io::Read>(

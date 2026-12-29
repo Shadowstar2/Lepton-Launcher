@@ -47,6 +47,7 @@ use lepton_core::skins::{
 use lepton_core::token_store::PlatformTokenStore;
 use tokio::runtime::Runtime;
 
+use crate::discord_rpc::DiscordRpcHandle;
 use crate::theme;
 use crate::APP_ICON_PNG;
 
@@ -306,6 +307,9 @@ pub struct LeptonApp {
     max_heap_input: String,
     danger_zone_open: bool,
 
+    // Optional Discord Rich Presence handle
+    discord_rpc: Option<DiscordRpcHandle>,
+
     // Skin management state
     active_skin_variant: SkinVariant,
     saved_skins: Vec<SavedSkinEntry>,
@@ -399,6 +403,12 @@ impl LeptonApp {
             })
             .unwrap_or((None, None, None));
 
+        let discord_rpc = if config.discord_rpc_enabled {
+            Some(DiscordRpcHandle::start_in_launcher())
+        } else {
+            None
+        };
+
         let logo_texture = load_logo_texture(ctx);
         let grass_icon_texture = load_grass_block_texture(ctx);
         let (tx, rx) = mpsc::channel();
@@ -486,6 +496,7 @@ impl LeptonApp {
             min_heap_input,
             max_heap_input,
             danger_zone_open: false,
+            discord_rpc,
             active_skin_variant,
             saved_skins,
             selected_skin_id,
@@ -825,6 +836,10 @@ impl LeptonApp {
                         instance_id,
                         jvm_pid,
                     };
+                    // Yield Rich Presence to lepton-daemon's "Playing Minecraft..." thread.
+                    if let Some(rpc) = self.discord_rpc.take() {
+                        rpc.stop();
+                    }
                     self.launch_progress = Some((format!("Running (PID {jvm_pid})"), 1.0));
                     self.launch_error = None;
                     self.status_line = format!(
@@ -1813,6 +1828,9 @@ impl LeptonApp {
         }
         self.launch_state = LaunchState::Idle;
         self.launch_progress = None;
+        if self.config.discord_rpc_enabled && self.discord_rpc.is_none() {
+            self.discord_rpc = Some(DiscordRpcHandle::start_in_launcher());
+        }
     }
 
     fn instance_action_button(
@@ -1915,6 +1933,7 @@ impl LeptonApp {
         let http = self.http.clone();
         let paths = self.paths.clone();
         let global_ram_mb = self.config.global_ram_mb;
+        let discord_rpc_enabled = self.config.discord_rpc_enabled;
         let danger_zone = self.config.danger_zone.clone();
         let tx = self.tx.clone();
         let task_instance_id = instance.id.clone();
@@ -1954,7 +1973,7 @@ impl LeptonApp {
             }
 
             let _ = tx.send(WorkerEvent::InstanceUpdated(instance));
-            let spec = match spec_res {
+            let mut spec = match spec_res {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = tx.send(WorkerEvent::LaunchFailed {
@@ -1965,6 +1984,7 @@ impl LeptonApp {
                     return;
                 }
             };
+            spec.discord_rpc_enabled = discord_rpc_enabled;
 
             let handoff_cancel = Arc::clone(&cancel_flag);
             let handoff_res =
@@ -5111,6 +5131,42 @@ impl LeptonApp {
             {
                 let _ = save_config(&self.paths, &self.config);
             }
+        });
+
+        // Integrations card: optional Discord Rich Presence
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Discord Rich Presence")
+                            .size(14.0)
+                            .strong()
+                            .color(theme::TEXT_BRIGHT),
+                    );
+                    ui.label(
+                        RichText::new("Show your Minecraft version and playtime on Discord.")
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut enabled = self.config.discord_rpc_enabled;
+                    if theme::toggle_switch(ui, &mut enabled, theme::ACCENT_CYAN).changed() {
+                        self.config.discord_rpc_enabled = enabled;
+                        if enabled {
+                            if self.discord_rpc.is_none()
+                                && !matches!(self.launch_state, LaunchState::Running { .. })
+                            {
+                                self.discord_rpc = Some(DiscordRpcHandle::start_in_launcher());
+                            }
+                        } else if let Some(rpc) = self.discord_rpc.take() {
+                            rpc.stop();
+                        }
+                        let _ = save_config(&self.paths, &self.config);
+                    }
+                });
+            });
         });
 
         // Guardrailed Danger Zone (full width)

@@ -468,6 +468,7 @@ where
         instance_id: instance.id.clone(),
         instance_name: instance.name.clone(),
         mc_version: instance.minecraft_version.clone(),
+        loader: instance.loader,
         fabric_loader_version: instance.loader_version.clone(),
         game_dir: instance.game_dir.clone(),
         logs_dir: paths.logs_dir.display().to_string(),
@@ -478,6 +479,7 @@ where
         player_name: session.username.clone(),
         player_uuid: session.uuid,
         auth_mode: session.mode,
+        discord_rpc_enabled: false,
     })
 }
 
@@ -546,6 +548,7 @@ pub fn build_launch_spec(
         instance_id: instance.id.clone(),
         instance_name: instance.name.clone(),
         mc_version: instance.minecraft_version.clone(),
+        loader: instance.loader,
         fabric_loader_version: instance.loader_version.clone(),
         game_dir: instance.game_dir.clone(),
         logs_dir: paths.logs_dir.display().to_string(),
@@ -556,6 +559,7 @@ pub fn build_launch_spec(
         player_name: session.username.clone(),
         player_uuid: session.uuid,
         auth_mode: session.mode,
+        discord_rpc_enabled: false,
     })
 }
 
