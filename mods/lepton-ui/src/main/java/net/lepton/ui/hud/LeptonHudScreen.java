@@ -16,12 +16,29 @@ import org.lwjgl.glfw.GLFW;
  */
 public final class LeptonHudScreen extends Screen {
     private static final int CARD_W = 308;
-    private static final int CARD_H = 240;
-    private static final float[] TAB_SCALE_PRESETS = {0.0f, 1.0f, 0.85f, 0.70f, 0.60f, 0.50f};
+    private static final int CARD_H = 256;
+
+    // Pollable digit keys (top row + numpad) for typing Tab List Scale without TextFieldWidget/charTyped.
+    private static final int[] DIGIT_KEYS = {
+            GLFW.GLFW_KEY_0, GLFW.GLFW_KEY_1, GLFW.GLFW_KEY_2, GLFW.GLFW_KEY_3, GLFW.GLFW_KEY_4,
+            GLFW.GLFW_KEY_5, GLFW.GLFW_KEY_6, GLFW.GLFW_KEY_7, GLFW.GLFW_KEY_8, GLFW.GLFW_KEY_9
+    };
+    private static final int[] NUMPAD_KEYS = {
+            GLFW.GLFW_KEY_KP_0, GLFW.GLFW_KEY_KP_1, GLFW.GLFW_KEY_KP_2, GLFW.GLFW_KEY_KP_3, GLFW.GLFW_KEY_KP_4,
+            GLFW.GLFW_KEY_KP_5, GLFW.GLFW_KEY_KP_6, GLFW.GLFW_KEY_KP_7, GLFW.GLFW_KEY_KP_8, GLFW.GLFW_KEY_KP_9
+    };
 
     private boolean wasLeftDown = true;
     private boolean wasRightShiftDown = true;
     private boolean wasEscDown = true;
+    private boolean wasBackspaceDown = false;
+    private boolean wasEnterDown = false;
+    private final boolean[] wasDigitDown = new boolean[10];
+    private final boolean[] wasNumpadDown = new boolean[10];
+
+    private boolean draggingTabSlider = false;
+    private boolean editingTabValue = false;
+    private String tabInputBuffer = "";
 
     public LeptonHudScreen() {
         super(Text.literal("Lepton HUD"));
@@ -34,6 +51,9 @@ public final class LeptonHudScreen extends Screen {
 
     @Override
     public void removed() {
+        this.draggingTabSlider = false;
+        this.editingTabValue = false;
+        this.tabInputBuffer = "";
         LeptonHudInteraction.resetTransientState();
         super.removed();
     }
@@ -48,7 +68,11 @@ public final class LeptonHudScreen extends Screen {
         long handle = mc.getWindow().getHandle();
         boolean leftDown = GLFW.glfwGetMouseButton(handle, GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
         boolean leftPressed = leftDown && !this.wasLeftDown;
+        boolean leftReleased = !leftDown && this.wasLeftDown;
         this.wasLeftDown = leftDown;
+
+        boolean shiftHeld = GLFW.glfwGetKey(handle, GLFW.GLFW_KEY_LEFT_SHIFT) == GLFW.GLFW_PRESS
+                || GLFW.glfwGetKey(handle, GLFW.GLFW_KEY_RIGHT_SHIFT) == GLFW.GLFW_PRESS;
 
         boolean rshiftDown = GLFW.glfwGetKey(handle, GLFW.GLFW_KEY_RIGHT_SHIFT) == GLFW.GLFW_PRESS;
         boolean rshiftPressed = rshiftDown && !this.wasRightShiftDown;
@@ -58,7 +82,14 @@ public final class LeptonHudScreen extends Screen {
         boolean escPressed = escDown && !this.wasEscDown;
         this.wasEscDown = escDown;
 
-        if (rshiftPressed || escPressed) {
+        if (this.editingTabValue) {
+            if (escPressed) {
+                this.editingTabValue = false;
+                this.tabInputBuffer = "";
+            } else {
+                pollTabInputKeys(handle);
+            }
+        } else if (rshiftPressed || escPressed) {
             LeptonHudConfig.get().save();
             mc.setScreen(null);
             return;
@@ -72,12 +103,12 @@ public final class LeptonHudScreen extends Screen {
         ctx.fill(0, 0, this.width, this.height, 0x550A0D12);
 
         // Direct interactive drag & corner-scale layer behind/around the centered settings card.
-        LeptonHudInteraction.renderAndInteract(ctx, mc, mouseX, mouseY, overCard);
+        LeptonHudInteraction.renderAndInteract(ctx, mc, mouseX, mouseY, overCard || this.draggingTabSlider);
 
         // Isolate settings card + buttons inside a clean identity matrix scope.
         boolean pushed = LeptonTheme.pushScaled(ctx, 0.0f, 0.0f, 1.0f);
         try {
-            renderSettingsCard(ctx, mc, cx, cy, mouseX, mouseY, leftPressed);
+            renderSettingsCard(ctx, mc, cx, cy, mouseX, mouseY, leftPressed, leftDown, leftReleased, shiftHeld);
         } finally {
             if (pushed) {
                 LeptonTheme.popScaled(ctx);
@@ -92,7 +123,10 @@ public final class LeptonHudScreen extends Screen {
             int cy,
             int mouseX,
             int mouseY,
-            boolean leftPressed
+            boolean leftPressed,
+            boolean leftDown,
+            boolean leftReleased,
+            boolean shiftHeld
     ) {
         // Card container
         LeptonTheme.drawModernCard(ctx, cx, cy, CARD_W, CARD_H, 0xE60F131B, LeptonTheme.HUD_CARD_BORDER);
@@ -175,44 +209,12 @@ public final class LeptonHudScreen extends Screen {
             }
         }
 
-        // Compact Tab List Scale cycle row
+        // Tab List Scale slider + clickable Auto reset + typeable percentage input
         int tabRowY = gridTopY + 4 * (rowH + rowGap) + 2;
         int tabRowW = CARD_W - padX * 2;
         int tabRowX = cx + padX;
-        boolean tabHover = hit(tabRowX, tabRowY, tabRowW, 22, mouseX, mouseY);
-        int tabFill = tabHover ? 0xCC1C222E : 0x8C10141C;
-        int tabBorder = tabHover ? LeptonTheme.HUD_ACCENT_BORDER : LeptonTheme.HUD_CARD_BORDER;
-        LeptonTheme.drawModernCard(ctx, tabRowX, tabRowY, tabRowW, 22, tabFill, tabBorder);
-        LeptonTheme.drawTextWithShadow(
-                ctx,
-                this.textRenderer,
-                Text.literal("Tab List Scale"),
-                tabRowX + 9,
-                tabRowY + (22 - this.textRenderer.fontHeight) / 2 + 1,
-                LeptonTheme.TEXT_PRIMARY
-        );
-        String tabVal = cfg.tabListScale <= 0.0f
-                ? String.format("Auto (%d%%)", Math.round(cfg.effectiveTabScale(LeptonTheme.getScaleFactor(mc)) * 100.0f))
-                : String.format("%d%%", Math.round(cfg.tabListScale * 100.0f));
-        LeptonTheme.drawTextWithShadow(
-                ctx,
-                this.textRenderer,
-                Text.literal(tabVal),
-                tabRowX + tabRowW - 9 - this.textRenderer.getWidth(tabVal),
-                tabRowY + (22 - this.textRenderer.fontHeight) / 2 + 1,
-                LeptonTheme.ACCENT_CYAN
-        );
-        if (leftPressed && tabHover) {
-            int nextIdx = 0;
-            for (int i = 0; i < TAB_SCALE_PRESETS.length; i++) {
-                if (Math.abs(TAB_SCALE_PRESETS[i] - cfg.tabListScale) < 0.02f) {
-                    nextIdx = (i + 1) % TAB_SCALE_PRESETS.length;
-                    break;
-                }
-            }
-            cfg.tabListScale = TAB_SCALE_PRESETS[nextIdx];
-            cfg.save();
-        }
+        int tabRowH = 38;
+        renderTabScaleControl(ctx, mc, cfg, tabRowX, tabRowY, tabRowW, tabRowH, mouseX, mouseY, leftPressed, leftDown, leftReleased, shiftHeld);
 
         // Subtle inline helper text (clarifies Reset restores FPS-only defaults)
         LeptonTheme.drawCenteredTextWithShadow(
@@ -234,12 +236,221 @@ public final class LeptonHudScreen extends Screen {
         int doneW = CARD_W - padX * 2 - btnW - btnGap;
 
         if (drawToolbarButton(ctx, resetX, btnY, btnW, btnH, "Reset", false, mouseX, mouseY) && leftPressed) {
+            this.draggingTabSlider = false;
+            this.editingTabValue = false;
+            this.tabInputBuffer = "";
             cfg.resetDefaults();
             return;
         }
         if (drawToolbarButton(ctx, doneX, btnY, doneW, btnH, "Done", true, mouseX, mouseY) && leftPressed) {
+            if (this.editingTabValue) {
+                commitTabInput(cfg);
+            }
             cfg.save();
             mc.setScreen(null);
+        }
+    }
+
+    private void renderTabScaleControl(
+            DrawContext ctx,
+            MinecraftClient mc,
+            LeptonHudConfig cfg,
+            int x,
+            int y,
+            int w,
+            int h,
+            int mouseX,
+            int mouseY,
+            boolean leftPressed,
+            boolean leftDown,
+            boolean leftReleased,
+            boolean shiftHeld
+    ) {
+        boolean isAuto = cfg.tabListScale <= 0.0f;
+        float effective = cfg.effectiveTabScale(LeptonTheme.getScaleFactor(mc));
+        int pctDisplay = Math.round(effective * 100.0f);
+
+        // Card frame
+        LeptonTheme.drawModernCard(ctx, x, y, w, h, 0x8C10141C, LeptonTheme.HUD_CARD_BORDER);
+
+        // Top row: label on left, [Auto] pill + editable [NN%] box on right
+        LeptonTheme.drawTextWithShadow(
+                ctx,
+                this.textRenderer,
+                Text.literal("Tab List Scale"),
+                x + 9,
+                y + 7,
+                LeptonTheme.TEXT_PRIMARY
+        );
+
+        int valBoxW = 40;
+        int valBoxH = 14;
+        int valBoxX = x + w - 9 - valBoxW;
+        int valBoxY = y + 4;
+        boolean valHover = hit(valBoxX, valBoxY, valBoxW, valBoxH, mouseX, mouseY);
+
+        int autoW = 30;
+        int autoH = 14;
+        int autoX = valBoxX - 5 - autoW;
+        int autoY = y + 4;
+        boolean autoHover = hit(autoX, autoY, autoW, autoH, mouseX, mouseY);
+
+        // Auto pill
+        int autoFill = isAuto ? 0xFF142C3E : (autoHover ? 0xCC262E3E : 0xFF1E222B);
+        int autoBorder = (isAuto || autoHover) ? LeptonTheme.HUD_ACCENT_BORDER : LeptonTheme.HUD_CARD_BORDER;
+        int autoFg = isAuto ? LeptonTheme.ACCENT_CYAN : LeptonTheme.TEXT_DIM;
+        LeptonTheme.drawModernCard(ctx, autoX, autoY, autoW, autoH, autoFill, autoBorder);
+        LeptonTheme.drawCenteredTextWithShadow(
+                ctx,
+                this.textRenderer,
+                Text.literal("Auto"),
+                autoX + autoW / 2,
+                autoY + 3,
+                autoFg
+        );
+
+        // Typeable percentage box
+        int valFill = this.editingTabValue ? 0xFF0C1622 : (valHover ? 0xCC1C222E : 0xFF151A24);
+        int valBorder = (this.editingTabValue || valHover) ? LeptonTheme.ACCENT_CYAN : LeptonTheme.HUD_CARD_BORDER;
+        LeptonTheme.drawModernCard(ctx, valBoxX, valBoxY, valBoxW, valBoxH, valFill, valBorder);
+        String boxText;
+        if (this.editingTabValue) {
+            boolean caret = ((System.currentTimeMillis() / 450L) & 1L) == 0L;
+            boxText = this.tabInputBuffer + (caret ? "|" : "");
+        } else {
+            boxText = pctDisplay + "%";
+        }
+        LeptonTheme.drawCenteredTextWithShadow(
+                ctx,
+                this.textRenderer,
+                Text.literal(boxText),
+                valBoxX + valBoxW / 2,
+                valBoxY + 3,
+                this.editingTabValue ? LeptonTheme.TEXT_PRIMARY : LeptonTheme.ACCENT_CYAN
+        );
+
+        // Handle clicks on Auto pill and percentage box
+        if (leftPressed) {
+            if (autoHover) {
+                this.editingTabValue = false;
+                this.tabInputBuffer = "";
+                cfg.tabListScale = 0.0f;
+                cfg.save();
+            } else if (valHover) {
+                this.editingTabValue = true;
+                this.tabInputBuffer = String.valueOf(pctDisplay);
+                syncInputKeyEdges(mc.getWindow().getHandle());
+            } else if (this.editingTabValue) {
+                commitTabInput(cfg);
+            }
+        }
+
+        // Bottom row: smooth drag slider (40%..=120%)
+        int trackX = x + 11;
+        int trackW = w - 22;
+        int trackY = y + 26;
+        int trackH = 4;
+        boolean sliderHit = hit(trackX - 4, trackY - 6, trackW + 8, trackH + 12, mouseX, mouseY);
+
+        if (leftPressed && sliderHit && !autoHover && !valHover) {
+            this.draggingTabSlider = true;
+            if (this.editingTabValue) {
+                this.editingTabValue = false;
+                this.tabInputBuffer = "";
+            }
+        }
+        if (this.draggingTabSlider && leftDown) {
+            float t = Math.max(0.0f, Math.min(1.0f, (mouseX - trackX) / (float) trackW));
+            float rawScale = LeptonHudConfig.TAB_MIN_SCALE
+                    + t * (LeptonHudConfig.TAB_MAX_SCALE - LeptonHudConfig.TAB_MIN_SCALE);
+            int pct = Math.round(rawScale * 100.0f);
+            if (shiftHeld) {
+                pct = Math.round(pct / 5.0f) * 5;
+            }
+            cfg.tabListScale = LeptonHudConfig.clampTabScale(pct / 100.0f);
+            effective = cfg.tabListScale;
+            isAuto = false;
+        }
+        if (this.draggingTabSlider && leftReleased) {
+            this.draggingTabSlider = false;
+            cfg.save();
+        }
+
+        // Track background + active fill
+        float norm = (effective - LeptonHudConfig.TAB_MIN_SCALE)
+                / (LeptonHudConfig.TAB_MAX_SCALE - LeptonHudConfig.TAB_MIN_SCALE);
+        norm = Math.max(0.0f, Math.min(1.0f, norm));
+        int fillW = Math.round(norm * trackW);
+
+        LeptonTheme.drawRoundedBox(ctx, trackX, trackY, trackW, trackH, 0xFF1E2430, 0xFF283040);
+        if (fillW > 0) {
+            int activeFill = isAuto ? 0x9938BDF8 : LeptonTheme.ACCENT_CYAN;
+            ctx.fill(trackX + 1, trackY + 1, trackX + Math.min(trackW - 1, Math.max(2, fillW)), trackY + trackH - 1, activeFill);
+        }
+
+        // Thumb knob
+        int knobSize = (this.draggingTabSlider || sliderHit) ? 10 : 8;
+        int knobX = trackX + fillW - knobSize / 2;
+        int knobY = trackY + trackH / 2 - knobSize / 2;
+        int knobFill = (this.draggingTabSlider || sliderHit) ? 0xFFFFFFFF : (isAuto ? 0xFF94A3B8 : 0xFFE2E8F0);
+        int knobBorder = (this.draggingTabSlider || sliderHit) ? LeptonTheme.ACCENT_CYAN : 0xFF0F172A;
+        LeptonTheme.drawRoundedBox(ctx, knobX, knobY, knobSize, knobSize, knobFill, knobBorder);
+    }
+
+    private void syncInputKeyEdges(long handle) {
+        this.wasBackspaceDown = GLFW.glfwGetKey(handle, GLFW.GLFW_KEY_BACKSPACE) == GLFW.GLFW_PRESS;
+        this.wasEnterDown = GLFW.glfwGetKey(handle, GLFW.GLFW_KEY_ENTER) == GLFW.GLFW_PRESS
+                || GLFW.glfwGetKey(handle, GLFW.GLFW_KEY_KP_ENTER) == GLFW.GLFW_PRESS;
+        for (int i = 0; i < 10; i++) {
+            this.wasDigitDown[i] = GLFW.glfwGetKey(handle, DIGIT_KEYS[i]) == GLFW.GLFW_PRESS;
+            this.wasNumpadDown[i] = GLFW.glfwGetKey(handle, NUMPAD_KEYS[i]) == GLFW.GLFW_PRESS;
+        }
+    }
+
+    private void pollTabInputKeys(long handle) {
+        boolean backspaceDown = GLFW.glfwGetKey(handle, GLFW.GLFW_KEY_BACKSPACE) == GLFW.GLFW_PRESS;
+        if (backspaceDown && !this.wasBackspaceDown && !this.tabInputBuffer.isEmpty()) {
+            this.tabInputBuffer = this.tabInputBuffer.substring(0, this.tabInputBuffer.length() - 1);
+        }
+        this.wasBackspaceDown = backspaceDown;
+
+        for (int i = 0; i < 10; i++) {
+            boolean dDown = GLFW.glfwGetKey(handle, DIGIT_KEYS[i]) == GLFW.GLFW_PRESS;
+            boolean nDown = GLFW.glfwGetKey(handle, NUMPAD_KEYS[i]) == GLFW.GLFW_PRESS;
+            if ((dDown && !this.wasDigitDown[i]) || (nDown && !this.wasNumpadDown[i])) {
+                if (this.tabInputBuffer.length() < 3) {
+                    this.tabInputBuffer += (char) ('0' + i);
+                }
+            }
+            this.wasDigitDown[i] = dDown;
+            this.wasNumpadDown[i] = nDown;
+        }
+
+        boolean enterDown = GLFW.glfwGetKey(handle, GLFW.GLFW_KEY_ENTER) == GLFW.GLFW_PRESS
+                || GLFW.glfwGetKey(handle, GLFW.GLFW_KEY_KP_ENTER) == GLFW.GLFW_PRESS;
+        if (enterDown && !this.wasEnterDown) {
+            commitTabInput(LeptonHudConfig.get());
+        }
+        this.wasEnterDown = enterDown;
+    }
+
+    private void commitTabInput(LeptonHudConfig cfg) {
+        this.editingTabValue = false;
+        String raw = this.tabInputBuffer.trim();
+        this.tabInputBuffer = "";
+        if (raw.isEmpty()) {
+            return;
+        }
+        try {
+            int parsed = Integer.parseInt(raw);
+            if (parsed <= 0) {
+                cfg.tabListScale = 0.0f;
+            } else {
+                cfg.tabListScale = LeptonHudConfig.clampTabScale(parsed / 100.0f);
+            }
+            cfg.save();
+        } catch (NumberFormatException ignored) {
+            // Keep existing value if unparseable.
         }
     }
 

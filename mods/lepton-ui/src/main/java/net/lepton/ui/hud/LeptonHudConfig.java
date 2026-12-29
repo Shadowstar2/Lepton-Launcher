@@ -19,6 +19,8 @@ public final class LeptonHudConfig {
     public static final float MAX_SCALE = 2.5f;
     public static final float DEFAULT_SCALE = 1.0f;
     public static final float DEFAULT_POTIONS_SCALE = 0.85f;
+    public static final float TAB_MIN_SCALE = 0.4f;
+    public static final float TAB_MAX_SCALE = 1.2f;
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static volatile LeptonHudConfig instance;
@@ -55,7 +57,7 @@ public final class LeptonHudConfig {
         if (Float.isNaN(raw) || Float.isInfinite(raw) || raw <= 0.0f) {
             return 0.0f;
         }
-        return Math.max(0.4f, Math.min(1.2f, raw));
+        return Math.max(TAB_MIN_SCALE, Math.min(TAB_MAX_SCALE, raw));
     }
 
     /** Computes the effective Tab list scale for the active GUI scale factor. */
