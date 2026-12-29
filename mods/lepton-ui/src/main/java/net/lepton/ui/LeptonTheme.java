@@ -1,6 +1,7 @@
 package net.lepton.ui;
 
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.text.Text;
@@ -47,6 +48,11 @@ public final class LeptonTheme {
 
     private static volatile boolean textMethodResolved = false;
     private static volatile Method drawTextWithShadowMethod = null;
+
+    // Cached cross-version Window.getScaleFactor() helper
+    // (returns double on 1.21.4 vs int on 1.21.6+ / 1.21.11+).
+    private static volatile boolean scaleFactorResolved = false;
+    private static volatile Method getScaleFactorMethod = null;
 
     // Cached cross-version DrawContext.getMatrices() scaling helpers
     // (MatrixStack on 1.21.4–1.21.5 vs org.joml.Matrix3x2fStack on 1.21.6+/1.21.11+).
@@ -331,5 +337,70 @@ public final class LeptonTheme {
                 && p[2] == int.class
                 && p[3] == int.class
                 && p[4] == int.class;
+    }
+
+    /**
+     * Return-type-agnostic wrapper for {@code Window.getScaleFactor()} ({@code method_4495}),
+     * avoiding {@code NoSuchMethodError} when the return type changed from {@code double}
+     * (1.21.4) to {@code int} (1.21.6+ / 1.21.11+).
+     */
+    public static double getScaleFactor(MinecraftClient mc) {
+        if (mc == null || mc.getWindow() == null) {
+            return 1.0;
+        }
+        Object window = mc.getWindow();
+        if (!scaleFactorResolved) {
+            resolveScaleFactorMethod(window.getClass());
+        }
+        Method m = getScaleFactorMethod;
+        if (m != null) {
+            try {
+                Object ret = m.invoke(window);
+                if (ret instanceof Number n) {
+                    double v = n.doubleValue();
+                    if (v > 0.0 && Double.isFinite(v)) {
+                        return v;
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Fall back to 1.0 if a future release changes Window internals.
+            }
+        }
+        return 1.0;
+    }
+
+    private static synchronized void resolveScaleFactorMethod(Class<?> windowClass) {
+        if (scaleFactorResolved) {
+            return;
+        }
+        scaleFactorResolved = true;
+
+        Set<String> candidateNames = new HashSet<>();
+        candidateNames.add("method_4495");
+        candidateNames.add("getScaleFactor");
+        try {
+            var resolver = FabricLoader.getInstance().getMappingResolver();
+            candidateNames.add(resolver.mapMethodName(
+                    "intermediary",
+                    "net.minecraft.class_1041",
+                    "method_4495",
+                    "()D"
+            ));
+            candidateNames.add(resolver.mapMethodName(
+                    "intermediary",
+                    "net.minecraft.class_1041",
+                    "method_4495",
+                    "()I"
+            ));
+        } catch (Throwable ignored) {
+        }
+
+        // Match by candidate name + zero parameters (ignoring return type completely).
+        for (Method m : windowClass.getMethods()) {
+            if (m.getParameterCount() == 0 && candidateNames.contains(m.getName())) {
+                getScaleFactorMethod = m;
+                return;
+            }
+        }
     }
 }

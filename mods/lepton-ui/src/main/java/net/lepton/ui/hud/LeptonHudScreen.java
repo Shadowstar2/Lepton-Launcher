@@ -192,7 +192,7 @@ public final class LeptonHudScreen extends Screen {
                 LeptonTheme.TEXT_PRIMARY
         );
         String tabVal = cfg.tabListScale <= 0.0f
-                ? String.format("Auto (%d%%)", Math.round(cfg.effectiveTabScale(mc.getWindow().getScaleFactor()) * 100.0f))
+                ? String.format("Auto (%d%%)", Math.round(cfg.effectiveTabScale(LeptonTheme.getScaleFactor(mc)) * 100.0f))
                 : String.format("%d%%", Math.round(cfg.tabListScale * 100.0f));
         LeptonTheme.drawTextWithShadow(
                 ctx,

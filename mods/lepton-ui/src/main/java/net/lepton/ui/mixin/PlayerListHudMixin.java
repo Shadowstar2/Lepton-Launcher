@@ -37,7 +37,7 @@ public abstract class PlayerListHudMixin {
         if (mc == null || mc.getWindow() == null) {
             return;
         }
-        double guiScale = mc.getWindow().getScaleFactor();
+        double guiScale = LeptonTheme.getScaleFactor(mc);
         float scale = LeptonHudConfig.get().effectiveTabScale(guiScale);
         if (Math.abs(scale - 1.0f) < 0.01f) {
             return;
