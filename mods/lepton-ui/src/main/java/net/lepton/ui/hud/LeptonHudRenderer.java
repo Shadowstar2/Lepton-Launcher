@@ -263,30 +263,30 @@ public final class LeptonHudRenderer {
             });
         }
 
-        int rowH = 14;
+        int rowH = 12;
         int maxNameW = 0;
         int maxTimeW = 0;
         for (int i = 0; i < names.size(); i++) {
             maxNameW = Math.max(maxNameW, tr.getWidth(names.get(i)));
             maxTimeW = Math.max(maxTimeW, tr.getWidth(timers.get(i)));
         }
-        int baseW = maxNameW + maxTimeW + 28;
-        int baseH = names.size() * rowH + 8;
+        int baseW = maxNameW + maxTimeW + 22;
+        int baseH = names.size() * rowH + 6;
 
         return drawScaled(ctx, HudModule.POTION_EFFECTS, mod, baseW, baseH, sw, sh, (ox, oy) -> {
             int border = accent ? LeptonTheme.HUD_ACCENT_BORDER : LeptonTheme.HUD_CARD_BORDER;
-            LeptonTheme.drawModernCard(ctx, ox, oy, baseW, baseH, LeptonTheme.HUD_CARD_BG, border);
+            LeptonTheme.drawModernCard(ctx, ox, oy, baseW, baseH, LeptonTheme.HUD_CARD_BG_SOFT, border);
             for (int i = 0; i < names.size(); i++) {
-                int ry = oy + 4 + i * rowH;
-                ctx.fill(ox + 6, ry + 4, ox + 9, ry + 7, colors.get(i));
-                LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(names.get(i)), ox + 13, ry + 2, LeptonTheme.TEXT_PRIMARY);
+                int ry = oy + 3 + i * rowH;
+                ctx.fill(ox + 5, ry + 3, ox + 8, ry + 6, colors.get(i));
+                LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(names.get(i)), ox + 11, ry + 1, LeptonTheme.TEXT_PRIMARY);
                 String t = timers.get(i);
                 LeptonTheme.drawTextWithShadow(
                         ctx,
                         tr,
                         Text.literal(t),
-                        ox + baseW - 7 - tr.getWidth(t),
-                        ry + 2,
+                        ox + baseW - 5 - tr.getWidth(t),
+                        ry + 1,
                         LeptonTheme.TEXT_MUTED
                 );
             }
@@ -618,6 +618,9 @@ public final class LeptonHudRenderer {
 
     private static String formatTicks(int ticks) {
         int secs = Math.max(0, ticks / 20);
+        if (secs >= 3600) {
+            return (secs / 3600) + "h";
+        }
         return String.format(Locale.ROOT, "%d:%02d", secs / 60, secs % 60);
     }
 

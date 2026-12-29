@@ -6,7 +6,8 @@
   "client": [
     "TitleScreenMixin",
     "InGameHudMixin",
-    "ScreenMixin"
+    "ScreenMixin",
+    "StatusEffectsDisplayMixin"
   ],
   "injectors": {
     "defaultRequire": 1

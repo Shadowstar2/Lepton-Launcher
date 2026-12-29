@@ -53,4 +53,20 @@ public abstract class InGameHudMixin {
             LeptonHudRenderer.renderAll(ctx, mc, false, null);
         }
     }
+
+    @Inject(
+            method = "renderStatusEffectOverlay",
+            at = @At("HEAD"),
+            cancellable = true,
+            require = 0
+    )
+    private void lepton$hideVanillaHudEffects(
+            DrawContext ctx,
+            RenderTickCounter tickCounter,
+            CallbackInfo ci
+    ) {
+        if (net.lepton.ui.hud.LeptonHudConfig.get().potionEffects.enabled) {
+            ci.cancel();
+        }
+    }
 }

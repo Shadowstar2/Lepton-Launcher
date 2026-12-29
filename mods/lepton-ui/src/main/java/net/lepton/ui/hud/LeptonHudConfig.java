@@ -18,6 +18,7 @@ public final class LeptonHudConfig {
     public static final float MIN_SCALE = 0.5f;
     public static final float MAX_SCALE = 2.5f;
     public static final float DEFAULT_SCALE = 1.0f;
+    public static final float DEFAULT_POTIONS_SCALE = 0.85f;
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static volatile LeptonHudConfig instance;
@@ -41,7 +42,7 @@ public final class LeptonHudConfig {
     // Only FPS is enabled by default on fresh configs.
     public ModuleConfig fps = new ModuleConfig(true, 10, 10, DEFAULT_SCALE);
     public ModuleConfig saturation = new ModuleConfig(false, 10, 34, DEFAULT_SCALE);
-    public ModuleConfig potionEffects = new ModuleConfig(false, 10, 66, DEFAULT_SCALE);
+    public ModuleConfig potionEffects = new ModuleConfig(false, 10, 62, DEFAULT_POTIONS_SCALE);
     public ModuleConfig ping = new ModuleConfig(false, 10, 106, DEFAULT_SCALE);
     public ModuleConfig cps = new ModuleConfig(false, 10, 130, DEFAULT_SCALE);
     public ModuleConfig coordinates = new ModuleConfig(false, 10, 154, DEFAULT_SCALE);
@@ -105,7 +106,7 @@ public final class LeptonHudConfig {
     public void resetDefaults() {
         this.fps = new ModuleConfig(true, 10, 10, DEFAULT_SCALE);
         this.saturation = new ModuleConfig(false, 10, 34, DEFAULT_SCALE);
-        this.potionEffects = new ModuleConfig(false, 10, 66, DEFAULT_SCALE);
+        this.potionEffects = new ModuleConfig(false, 10, 62, DEFAULT_POTIONS_SCALE);
         this.ping = new ModuleConfig(false, 10, 106, DEFAULT_SCALE);
         this.cps = new ModuleConfig(false, 10, 130, DEFAULT_SCALE);
         this.coordinates = new ModuleConfig(false, 10, 154, DEFAULT_SCALE);
@@ -117,7 +118,7 @@ public final class LeptonHudConfig {
     public void ensureDefaults() {
         if (this.fps == null) this.fps = new ModuleConfig(true, 10, 10, DEFAULT_SCALE);
         if (this.saturation == null) this.saturation = new ModuleConfig(false, 10, 34, DEFAULT_SCALE);
-        if (this.potionEffects == null) this.potionEffects = new ModuleConfig(false, 10, 66, DEFAULT_SCALE);
+        if (this.potionEffects == null) this.potionEffects = new ModuleConfig(false, 10, 62, DEFAULT_POTIONS_SCALE);
         if (this.ping == null) this.ping = new ModuleConfig(false, 10, 106, DEFAULT_SCALE);
         if (this.cps == null) this.cps = new ModuleConfig(false, 10, 130, DEFAULT_SCALE);
         if (this.coordinates == null) this.coordinates = new ModuleConfig(false, 10, 154, DEFAULT_SCALE);
