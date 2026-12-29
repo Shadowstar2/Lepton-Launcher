@@ -54,6 +54,7 @@ enum ActivePage {
     Shaders,
     ResourcePacks,
     Skins,
+    Accounts,
     Settings,
 }
 
@@ -288,6 +289,8 @@ pub struct LeptonApp {
     status_line: String,
     allowlist_notice: Option<String>,
     auth_error: Option<String>,
+    auth_status: Option<String>,
+    auth_task: Option<tokio::task::JoinHandle<()>>,
     device_code_prompt: Option<DeviceCodeResponse>,
 
     // Danger Zone inputs
@@ -461,6 +464,8 @@ impl LeptonApp {
             ),
             allowlist_notice: None,
             auth_error: None,
+            auth_status: None,
+            auth_task: None,
             device_code_prompt: None,
             min_heap_input,
             max_heap_input,
@@ -511,6 +516,8 @@ impl LeptonApp {
             match evt {
                 WorkerEvent::DeviceCodeReady(dc) => {
                     self.status_line = "Waiting for Microsoft browser verification...".to_string();
+                    self.auth_status =
+                        Some("Waiting for Microsoft browser verification...".to_string());
                     self.device_code_prompt = Some(dc);
                     self.allowlist_notice = None;
                     self.auth_error = None;
@@ -522,11 +529,15 @@ impl LeptonApp {
                     self.device_code_prompt = None;
                     self.allowlist_notice = None;
                     self.auth_error = None;
+                    self.auth_status = None;
+                    self.auth_task = None;
                     self.busy_label = None;
                 }
                 WorkerEvent::AuthAllowlistPending(msg) => {
                     self.allowlist_notice = Some(msg);
                     self.auth_error = None;
+                    self.auth_status = None;
+                    self.auth_task = None;
                     self.device_code_prompt = None;
                     self.busy_label = None;
                     self.status_line =
@@ -535,6 +546,8 @@ impl LeptonApp {
                 }
                 WorkerEvent::AuthFailed(err) => {
                     self.auth_error = Some(err.clone());
+                    self.auth_status = None;
+                    self.auth_task = None;
                     self.device_code_prompt = None;
                     self.busy_label = None;
                     self.status_line = format!("Authentication failed: {err}");
@@ -1547,15 +1560,31 @@ impl LeptonApp {
         });
     }
 
+    fn cancel_microsoft_login(&mut self) {
+        if let Some(handle) = self.auth_task.take() {
+            handle.abort();
+        }
+        self.device_code_prompt = None;
+        self.busy_label = None;
+        self.auth_error = None;
+        self.auth_status = Some("Sign-in canceled.".to_string());
+        self.status_line = "Sign-in canceled".to_string();
+    }
+
     fn start_microsoft_login(&mut self, ctx: egui::Context) {
+        if let Some(prev) = self.auth_task.take() {
+            prev.abort();
+        }
         self.busy_label = Some("Starting Microsoft OAuth...".to_string());
         self.auth_error = None;
         self.allowlist_notice = None;
-        self.active_page = ActivePage::Settings;
+        self.auth_status = Some("Requesting Microsoft device code...".to_string());
+        self.device_code_prompt = None;
+        self.active_page = ActivePage::Accounts;
         let auth = AuthClient::new(self.http.clone());
         let tx = self.tx.clone();
 
-        self.rt.spawn(async move {
+        let handle = self.rt.spawn(async move {
             let dc = match auth.start_device_code_flow().await {
                 Ok(dc) => dc,
                 Err(e) => {
@@ -1591,6 +1620,7 @@ impl LeptonApp {
             }
             ctx.request_repaint();
         });
+        self.auth_task = Some(handle);
     }
 
     fn cancel_launch(&mut self) {
@@ -1872,6 +1902,7 @@ impl LeptonApp {
                     (ActivePage::Shaders, "✦", "Shaders"),
                     (ActivePage::ResourcePacks, "▤", "Resource Packs"),
                     (ActivePage::Skins, "◉", "Skins"),
+                    (ActivePage::Accounts, "◎", "Accounts"),
                     (ActivePage::Settings, "⚙", "Settings"),
                 ] {
                     let active = self.active_page == page;
@@ -4195,15 +4226,22 @@ impl LeptonApp {
         }
     }
 
-    fn render_settings_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_accounts_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading(
-            RichText::new("Settings")
+            RichText::new("Accounts")
                 .size(22.0)
                 .strong()
                 .color(theme::TEXT_BRIGHT),
         );
+        ui.label(
+            RichText::new("Manage your Microsoft account and sign-in status.")
+                .size(12.5)
+                .color(theme::TEXT_MUTED),
+        );
 
-        // Auth & Microsoft Device Code panel (full width)
+        ui.add_space(6.0);
+
+        // Account & Authentication card (full width)
         theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
@@ -4212,40 +4250,266 @@ impl LeptonApp {
                     .strong()
                     .color(theme::TEXT_BRIGHT),
             );
-            if let Some(ref dc) = self.device_code_prompt {
-                ui.horizontal(|ui| {
-                    ui.label("Enter code in browser:");
-                    ui.label(
-                        RichText::new(&dc.user_code)
-                            .size(18.0)
-                            .strong()
-                            .monospace()
-                            .color(theme::ACCENT_CYAN),
-                    );
-                    if ui.button("Copy Code").clicked() {
-                        ui.ctx().copy_text(dc.user_code.clone());
-                    }
-                    if ui.button("Open Verification Page").clicked() {
-                        let _ = open::that(&dc.verification_uri);
-                    }
-                });
-                ui.label(RichText::new(&dc.verification_uri).size(11.5).color(theme::TEXT_DIM));
-            }
-            if let Some(ref notice) = self.allowlist_notice {
-                theme::pill_frame(Color32::from_rgb(44, 36, 18), theme::WARN_AMBER).show(ui, |ui| {
-                    ui.label(RichText::new(notice).size(12.0).color(theme::WARN_AMBER));
-                });
-            }
-            if let Some(ref err) = self.auth_error {
-                ui.label(RichText::new(err).size(12.0).color(theme::ERR_RED));
-            }
-            if self.device_code_prompt.is_none()
-                && !self.config.developer_mode
-                && ui.button("Sign in with Microsoft (Device Code)").clicked()
+            ui.add_space(6.0);
+
+            if self.config.developer_mode {
+                let uname = self.config.developer_username.trim();
+                let uuid_str = if !uname.is_empty() {
+                    offline_uuid(uname).to_string()
+                } else {
+                    String::new()
+                };
+                theme::pill_frame(Color32::from_rgb(32, 24, 48), theme::ACCENT_VIOLET).show(
+                    ui,
+                    |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(
+                                "Offline Mode is active in the sidebar. Disable Offline Mode to sign in with a Microsoft account.",
+                            )
+                            .size(12.0)
+                            .color(Color32::from_rgb(196, 181, 253)),
+                        );
+                    },
+                );
+                if !uname.is_empty() {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        self.draw_account_avatar(ui, uname);
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(uname)
+                                    .size(15.5)
+                                    .strong()
+                                    .color(theme::TEXT_BRIGHT),
+                            );
+                            ui.label(
+                                RichText::new("Offline Account")
+                                    .size(11.5)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            if !uuid_str.is_empty() {
+                                ui.label(
+                                    RichText::new(uuid_str)
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(theme::TEXT_DIM),
+                                );
+                            }
+                        });
+                    });
+                }
+            } else if let Some(session) = self
+                .session
+                .as_ref()
+                .filter(|s| s.mode == AuthMode::Microsoft)
+                .cloned()
             {
-                self.start_microsoft_login(ctx.clone());
+                let mut sign_out = false;
+                ui.horizontal(|ui| {
+                    self.draw_account_avatar(ui, &session.username);
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&session.username)
+                                    .size(16.0)
+                                    .strong()
+                                    .color(theme::TEXT_BRIGHT),
+                            );
+                            theme::pill_frame(
+                                Color32::from_rgb(16, 42, 34),
+                                Color32::from_rgb(38, 120, 92),
+                            )
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("● Microsoft Account")
+                                        .size(10.5)
+                                        .color(theme::OK_GREEN),
+                                );
+                            });
+                        });
+                        ui.label(
+                            RichText::new(session.uuid.to_string())
+                                .size(11.0)
+                                .monospace()
+                                .color(theme::TEXT_DIM),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::uninstall_button(ui, "Sign Out", 96.0).clicked() {
+                            sign_out = true;
+                        }
+                    });
+                });
+                if sign_out {
+                    let _ = self.token_store.clear();
+                    self.session = None;
+                    self.auth_status = Some("Signed out.".to_string());
+                    self.status_line = "Signed out".to_string();
+                }
+            } else if self.device_code_prompt.is_some() || self.auth_task.is_some() {
+                if let Some(dc) = self.device_code_prompt.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Enter code in browser:")
+                                .size(13.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.label(
+                            RichText::new(&dc.user_code)
+                                .size(20.0)
+                                .strong()
+                                .monospace()
+                                .color(theme::ACCENT_CYAN),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(&dc.verification_uri)
+                            .size(11.5)
+                            .monospace()
+                            .color(theme::TEXT_DIM),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if theme::secondary_button(ui, "Copy Code").clicked() {
+                            ui.ctx().copy_text(dc.user_code.clone());
+                            self.auth_status =
+                                Some("Copied verification code to clipboard.".to_string());
+                        }
+                        if theme::primary_button(
+                            ui,
+                            "Open Verification Page",
+                            egui::vec2(168.0, 30.0),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            let _ = open::that(&dc.verification_uri);
+                        }
+                        if theme::danger_action_button(ui, "Cancel", egui::vec2(84.0, 30.0))
+                            .clicked()
+                        {
+                            self.cancel_microsoft_login();
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Starting Microsoft device-code sign-in...")
+                                .size(12.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        if theme::danger_action_button(ui, "Cancel", egui::vec2(84.0, 30.0))
+                            .clicked()
+                        {
+                            self.cancel_microsoft_login();
+                        }
+                    });
+                }
+
+                if let Some(ref status) = self.auth_status {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(status).size(12.0).color(theme::ACCENT_CYAN));
+                    });
+                }
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Sign in with your Microsoft account to play Minecraft Java Edition and manage skins.",
+                    )
+                    .size(12.5)
+                    .color(theme::TEXT_MUTED),
+                );
+                ui.add_space(8.0);
+                if theme::primary_button(
+                    ui,
+                    "Sign in with Microsoft",
+                    egui::vec2(180.0, 34.0),
+                    true,
+                )
+                .clicked()
+                {
+                    self.start_microsoft_login(ctx.clone());
+                }
+                if let Some(ref status) = self.auth_status {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(status).size(12.0).color(theme::TEXT_MUTED));
+                }
+            }
+
+            if let Some(ref notice) = self.allowlist_notice {
+                ui.add_space(8.0);
+                theme::pill_frame(Color32::from_rgb(44, 36, 18), theme::WARN_AMBER).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!("⚠ {notice}"))
+                            .size(12.0)
+                            .color(theme::WARN_AMBER),
+                    );
+                });
+            }
+
+            if let Some(ref err) = self.auth_error {
+                ui.add_space(8.0);
+                theme::danger_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!("✖ {err}"))
+                            .size(12.0)
+                            .color(theme::ERR_RED),
+                    );
+                });
             }
         });
+    }
+
+    fn draw_account_avatar(&self, ui: &mut egui::Ui, username: &str) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(8),
+            theme::BG_INPUT,
+            egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+        if let Some((ref rgba, w, h)) = self.skin_raw_rgba {
+            if let Some(head_img) = build_skin_head_preview(rgba, w, h) {
+                let head_tex = ui.ctx().load_texture(
+                    "lepton_account_avatar_head",
+                    head_img,
+                    TextureOptions::NEAREST,
+                );
+                let inner = rect.shrink(4.0);
+                ui.put(
+                    inner,
+                    egui::Image::new(&head_tex)
+                        .fit_to_exact_size(egui::vec2(40.0, 40.0))
+                        .corner_radius(egui::CornerRadius::same(4)),
+                );
+                return;
+            }
+        }
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            mod_monogram(username),
+            egui::FontId::proportional(16.0),
+            theme::ACCENT_CYAN,
+        );
+    }
+
+    fn render_settings_page(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        ui.heading(
+            RichText::new("Settings")
+                .size(22.0)
+                .strong()
+                .color(theme::TEXT_BRIGHT),
+        );
 
         // Global RAM Slider (1536 MB default, no hard 1024 MB cap) — full width
         theme::card_frame().show(ui, |ui| {
@@ -5770,6 +6034,7 @@ impl eframe::App for LeptonApp {
                     ActivePage::Shaders => self.render_shaders_page(ui, ctx),
                     ActivePage::ResourcePacks => self.render_resource_packs_page(ui, ctx),
                     ActivePage::Skins => self.render_skins_page(ui, ctx),
+                    ActivePage::Accounts => self.render_accounts_page(ui, ctx),
                     ActivePage::Settings => self.render_settings_page(ui, ctx),
                 });
             });
@@ -5871,6 +6136,37 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
     } else {
         prefix
     }
+}
+
+fn build_skin_head_preview(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<egui::ColorImage> {
+    if width != 64 || (height != 64 && height != 32) {
+        return None;
+    }
+    let out_w = 8usize;
+    let out_h = 8usize;
+    let mut pixels = vec![Color32::TRANSPARENT; out_w * out_h];
+    let sample = |sx: usize, sy: usize| -> Color32 {
+        let idx = (sy * width as usize + sx) * 4;
+        if idx + 3 >= rgba.len() {
+            return Color32::TRANSPARENT;
+        }
+        Color32::from_rgba_unmultiplied(rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3])
+    };
+    for y in 0..8 {
+        for x in 0..8 {
+            let base = sample(8 + x, 8 + y);
+            let hat = sample(40 + x, 8 + y);
+            pixels[y * out_w + x] = if hat.a() > 0 { hat } else { base };
+        }
+    }
+    Some(egui::ColorImage {
+        size: [out_w, out_h],
+        pixels,
+    })
 }
 
 fn build_skin_front_preview(
