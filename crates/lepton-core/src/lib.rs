@@ -10,5 +10,6 @@ pub mod mojang;
 pub mod paths;
 pub mod skins;
 pub mod token_store;
+pub mod updater;
 
 pub use paths::LeptonPaths;

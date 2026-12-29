@@ -67,6 +67,12 @@ pub struct LauncherConfig {
     /// Optional Discord Rich Presence over local IPC (default `true`).
     #[serde(default = "default_true")]
     pub discord_rpc_enabled: bool,
+    /// Automatically check GitHub Releases for newer versions on startup (default `true`).
+    #[serde(default = "default_true")]
+    pub check_for_updates: bool,
+    /// Optional release tag skipped by the user (e.g., `"v1.1.0"`).
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -84,6 +90,8 @@ impl Default for LauncherConfig {
             danger_zone: DangerZoneConfig::default(),
             close_on_launch: true,
             discord_rpc_enabled: true,
+            check_for_updates: true,
+            skipped_update_version: None,
         }
     }
 }

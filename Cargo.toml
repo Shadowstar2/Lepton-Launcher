@@ -40,6 +40,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 discord-rich-presence = "1.2"
+semver = "1"
 
 [profile.release]
 opt-level = "s"

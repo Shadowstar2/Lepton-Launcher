@@ -45,6 +45,7 @@ use lepton_core::skins::{
     set_skin_variant, upload_skin, ActiveSkinInfo, SavedSkinEntry, SkinVariant,
 };
 use lepton_core::token_store::PlatformTokenStore;
+use lepton_core::updater::{check_for_updates, UpdateCheckOutcome, UpdateInfo};
 use tokio::runtime::Runtime;
 
 use crate::discord_rpc::DiscordRpcHandle;
@@ -179,6 +180,10 @@ enum WorkerEvent {
         instance_id: String,
         error: String,
     },
+    UpdateCheckFinished {
+        outcome: UpdateCheckOutcome,
+        manual: bool,
+    },
 }
 
 struct NewInstanceDraft {
@@ -310,6 +315,11 @@ pub struct LeptonApp {
     // Optional Discord Rich Presence handle
     discord_rpc: Option<DiscordRpcHandle>,
 
+    // Automatic update checker state
+    available_update: Option<UpdateInfo>,
+    update_checking: bool,
+    update_status: Option<(String, Color32)>,
+
     // Skin management state
     active_skin_variant: SkinVariant,
     saved_skins: Vec<SavedSkinEntry>,
@@ -413,6 +423,28 @@ impl LeptonApp {
         let grass_icon_texture = load_grass_block_texture(ctx);
         let (tx, rx) = mpsc::channel();
 
+        let update_checking = config.check_for_updates;
+        if update_checking {
+            let http_clone = http.clone();
+            let tx_clone = tx.clone();
+            let ctx_clone = ctx.clone();
+            let skipped = config.skipped_update_version.clone();
+            rt.spawn(async move {
+                let outcome = check_for_updates(
+                    &http_clone,
+                    env!("CARGO_PKG_VERSION"),
+                    skipped.as_deref(),
+                    false,
+                )
+                .await;
+                let _ = tx_clone.send(WorkerEvent::UpdateCheckFinished {
+                    outcome,
+                    manual: false,
+                });
+                ctx_clone.request_repaint();
+            });
+        }
+
         Self {
             rt,
             http,
@@ -497,6 +529,9 @@ impl LeptonApp {
             max_heap_input,
             danger_zone_open: false,
             discord_rpc,
+            available_update: None,
+            update_checking,
+            update_status: None,
             active_skin_variant,
             saved_skins,
             selected_skin_id,
@@ -714,6 +749,39 @@ impl LeptonApp {
                     self.skin_status = Some((err.clone(), theme::ERR_RED));
                     self.status_line = format!("Skin error: {err}");
                 }
+                WorkerEvent::UpdateCheckFinished { outcome, manual } => {
+                    self.update_checking = false;
+                    match outcome {
+                        UpdateCheckOutcome::UpdateAvailable(info) => {
+                            if manual {
+                                self.update_status = Some((
+                                    format!("Update available: v{}", info.latest_version),
+                                    theme::ACCENT_CYAN,
+                                ));
+                            }
+                            self.available_update = Some(info);
+                        }
+                        UpdateCheckOutcome::UpToDate { current_version } => {
+                            if manual {
+                                self.update_status = Some((
+                                    format!("You're up to date (v{current_version})."),
+                                    theme::OK_GREEN,
+                                ));
+                            }
+                        }
+                        UpdateCheckOutcome::Skipped { .. } => {
+                            // Startup checks stay silent for skipped versions.
+                        }
+                        UpdateCheckOutcome::Failed(err) => {
+                            if manual {
+                                self.update_status = Some((
+                                    format!("Could not check for updates: {err}"),
+                                    theme::WARN_AMBER,
+                                ));
+                            }
+                        }
+                    }
+                }
                 WorkerEvent::ModIconLoaded {
                     url,
                     rgba,
@@ -897,6 +965,31 @@ impl LeptonApp {
                 }
             }
             ctx.request_repaint();
+        });
+    }
+
+    fn spawn_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_status = Some(("Checking for updates...".to_string(), theme::TEXT_MUTED));
+        }
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        let ctx_clone = ctx.clone();
+        let skipped = self.config.skipped_update_version.clone();
+        self.rt.spawn(async move {
+            let outcome = check_for_updates(
+                &http,
+                env!("CARGO_PKG_VERSION"),
+                skipped.as_deref(),
+                manual,
+            )
+            .await;
+            let _ = tx.send(WorkerEvent::UpdateCheckFinished { outcome, manual });
+            ctx_clone.request_repaint();
         });
     }
 
@@ -5169,6 +5262,75 @@ impl LeptonApp {
             });
         });
 
+        // Updates card: automatic GitHub Releases check + manual Check Now
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Check for updates on startup")
+                            .size(14.0)
+                            .strong()
+                            .color(theme::TEXT_BRIGHT),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Current version v{} · checks GitHub Releases quietly in the background.",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut enabled = self.config.check_for_updates;
+                    if theme::toggle_switch(ui, &mut enabled, theme::ACCENT_CYAN).changed() {
+                        self.config.check_for_updates = enabled;
+                        let _ = save_config(&self.paths, &self.config);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let btn_label = if self.update_checking {
+                    "Checking..."
+                } else {
+                    "Check Now"
+                };
+                if ui
+                    .add_enabled_ui(!self.update_checking, |ui| {
+                        theme::secondary_button(ui, btn_label)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.spawn_update_check(_ctx, true);
+                }
+                if self.update_checking {
+                    ui.spinner();
+                }
+                if let Some((ref msg, color)) = self.update_status {
+                    ui.label(RichText::new(msg).size(12.0).color(color));
+                }
+                if let Some(ref skipped) = self.config.skipped_update_version.clone() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::clickable_cursor(
+                            ui.small_button(format!("Reset skipped ({skipped})")),
+                        )
+                        .clicked()
+                        {
+                            self.config.skipped_update_version = None;
+                            let _ = save_config(&self.paths, &self.config);
+                            self.update_status = Some((
+                                "Cleared skipped update version.".to_string(),
+                                theme::TEXT_MUTED,
+                            ));
+                        }
+                    });
+                }
+            });
+        });
+
         // Guardrailed Danger Zone (full width)
         theme::danger_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -6245,6 +6407,124 @@ impl LeptonApp {
         }
     }
 
+    fn render_update_modal(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+
+        let mut keep_open = true;
+        let mut download = false;
+        let mut skip = false;
+        let mut later = false;
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            later = true;
+        }
+
+        egui::Window::new(
+            RichText::new("Update Available")
+                .size(15.5)
+                .strong()
+                .color(theme::TEXT_BRIGHT),
+        )
+        .id(egui::Id::new("lepton_update_available_modal"))
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(false)
+        .frame(theme::modal_frame())
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_size(egui::vec2(460.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::pill_frame(Color32::from_rgb(16, 40, 56), theme::ACCENT_CYAN).show(
+                    ui,
+                    |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "v{}  →  v{}",
+                                info.current_version, info.latest_version
+                            ))
+                            .size(12.0)
+                            .strong()
+                            .color(theme::ACCENT_CYAN),
+                        );
+                    },
+                );
+                if let Some(ref asset_name) = info.asset_name {
+                    ui.label(
+                        RichText::new(asset_name)
+                            .size(11.0)
+                            .color(theme::TEXT_DIM),
+                    );
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Release Notes")
+                    .size(12.0)
+                    .strong()
+                    .color(theme::TEXT_MUTED),
+            );
+            egui::Frame::new()
+                .fill(theme::BG_INPUT)
+                .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                .corner_radius(egui::CornerRadius::same(theme::RADIUS_CONTROL))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            let notes = if info.release_notes.is_empty() {
+                                "No release notes provided."
+                            } else {
+                                info.release_notes.as_str()
+                            };
+                            ui.label(
+                                RichText::new(notes)
+                                    .size(12.0)
+                                    .color(theme::TEXT_INPUT),
+                            );
+                        });
+                });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, "Download Update", egui::vec2(140.0, 32.0), true)
+                    .clicked()
+                {
+                    download = true;
+                }
+                if theme::secondary_button(ui, "Skip this version").clicked() {
+                    skip = true;
+                }
+                if theme::secondary_button(ui, "Later").clicked() {
+                    later = true;
+                }
+            });
+        });
+
+        if download {
+            let target_url = &info.html_url;
+            if let Err(e) = open::that(target_url) {
+                self.status_line = format!("Failed to open release page: {e}");
+            } else {
+                self.status_line = format!("Opened release page for v{}.", info.latest_version);
+            }
+            self.available_update = None;
+        } else if skip {
+            self.config.skipped_update_version = Some(info.tag_name.clone());
+            let _ = save_config(&self.paths, &self.config);
+            self.update_status = Some((
+                format!("Skipped {}", info.tag_name),
+                theme::TEXT_MUTED,
+            ));
+            self.available_update = None;
+        } else if later || !keep_open {
+            self.available_update = None;
+        }
+    }
+
     fn render_uninstall_modal(&mut self, ctx: &egui::Context) {
         if let Some((inst_id, inst_name)) = self.confirm_delete_instance.clone() {
             let mut keep_open = true;
@@ -6490,6 +6770,7 @@ impl eframe::App for LeptonApp {
         self.render_sidebar(ctx);
         self.render_new_instance_modal(ctx);
         self.render_uninstall_modal(ctx);
+        self.render_update_modal(ctx);
         self.handle_drag_and_drop(ctx);
 
         // Subtle status bar along the bottom of the main workspace
