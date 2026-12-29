@@ -1,0 +1,20 @@
+Lepton Launcher — Branding & Visual Assets License
+
+Copyright (c) 2026 Yang (Shadowstar2). All Rights Reserved.
+
+The MIT License in the root `LICENSE` file applies strictly to the source code
+of this repository. It does NOT apply to the visual branding assets contained
+in this directory, including:
+
+  - The "Lepton Launcher" name and wordmark
+  - Logos, application icons (.ico, .icns, .png), and banner/UI branding artwork
+
+You may NOT copy, modify, redistribute, or use these assets in forks,
+modified builds, or derivative projects without explicit written permission.
+
+If you fork or redistribute modified versions of Lepton Launcher, you must
+replace all branding assets with your own and register your own Microsoft Entra
+OAuth Client ID via https://aka.ms/mce-reviewappid.
+
+Note: Any compiled mod binaries or non-branding files in this directory (if
+present) are governed by the root MIT LICENSE file unless noted otherwise.
