@@ -52,6 +52,9 @@ pub struct LauncherConfig {
     pub default_mc_version: String,
     pub developer_mode: bool,
     pub developer_username: String,
+    /// Saved offline account usernames managed in the `Accounts` tab (gated behind Offline Mode).
+    #[serde(default)]
+    pub offline_accounts: Vec<String>,
     /// Optional global max heap (MB) configured via the Settings RAM slider.
     /// When `None`, Lepton Launcher uses the soft `< 1 GB` auto-tuned default.
     #[serde(default)]
@@ -66,6 +69,7 @@ impl Default for LauncherConfig {
             default_mc_version: DEFAULT_MC_VERSION.to_string(),
             developer_mode: false,
             developer_username: "LeptonDev".to_string(),
+            offline_accounts: Vec::new(),
             global_ram_mb: None,
             danger_zone: DangerZoneConfig::default(),
             close_on_launch: true,

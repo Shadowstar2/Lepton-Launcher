@@ -292,6 +292,9 @@ pub struct LeptonApp {
     auth_status: Option<String>,
     auth_task: Option<tokio::task::JoinHandle<()>>,
     device_code_prompt: Option<DeviceCodeResponse>,
+    saved_msa_session: Option<AccountSession>,
+    offline_account_draft: String,
+    offline_account_error: Option<String>,
 
     // Danger Zone inputs
     min_heap_input: String,
@@ -342,10 +345,13 @@ impl LeptonApp {
 
         let token_store = PlatformTokenStore::new(&paths.token_file);
         let stored_session = token_store.load().ok().flatten();
+        let saved_msa_session = stored_session
+            .clone()
+            .filter(|s| s.mode == AuthMode::Microsoft);
         let session = if config.developer_mode {
             offline_session(&config.developer_username).ok()
         } else {
-            stored_session
+            saved_msa_session.clone()
         };
 
         let system_mem = detect_system_memory();
@@ -467,6 +473,9 @@ impl LeptonApp {
             auth_status: None,
             auth_task: None,
             device_code_prompt: None,
+            saved_msa_session,
+            offline_account_draft: String::new(),
+            offline_account_error: None,
             min_heap_input,
             max_heap_input,
             danger_zone_open: false,
@@ -525,6 +534,9 @@ impl LeptonApp {
                 WorkerEvent::AuthSucceeded(session) => {
                     let _ = self.token_store.save(&session);
                     self.status_line = format!("Signed in as {}", session.username);
+                    self.saved_msa_session = Some(session.clone());
+                    self.config.developer_mode = false;
+                    let _ = save_config(&self.paths, &self.config);
                     self.session = Some(session);
                     self.device_code_prompt = None;
                     self.allowlist_notice = None;
@@ -1842,8 +1854,27 @@ impl LeptonApp {
 
     fn refresh_developer_session(&mut self) {
         if self.config.developer_mode {
-            match offline_session(&self.config.developer_username) {
+            let trimmed = self.config.developer_username.trim().to_string();
+            let active_name = if !trimmed.is_empty() {
+                trimmed
+            } else if let Some(first) = self.config.offline_accounts.first().cloned() {
+                self.config.developer_username = first.clone();
+                first
+            } else {
+                self.session = None;
+                let _ = save_config(&self.paths, &self.config);
+                return;
+            };
+            match offline_session(&active_name) {
                 Ok(sess) => {
+                    if !self
+                        .config
+                        .offline_accounts
+                        .iter()
+                        .any(|u| u.eq_ignore_ascii_case(&active_name))
+                    {
+                        self.config.offline_accounts.push(active_name);
+                    }
                     self.session = Some(sess);
                     self.auth_error = None;
                 }
@@ -1852,8 +1883,81 @@ impl LeptonApp {
                 }
             }
         } else {
-            self.session = self.token_store.load().ok().flatten();
+            self.session = self
+                .saved_msa_session
+                .clone()
+                .or_else(|| self.token_store.load().ok().flatten());
         }
+        let _ = save_config(&self.paths, &self.config);
+    }
+
+    fn add_offline_account(&mut self) {
+        let trimmed = self.offline_account_draft.trim().to_string();
+        match offline_session(&trimmed) {
+            Ok(sess) => {
+                if !self
+                    .config
+                    .offline_accounts
+                    .iter()
+                    .any(|u| u.eq_ignore_ascii_case(&trimmed))
+                {
+                    self.config.offline_accounts.push(trimmed.clone());
+                }
+                self.config.developer_username = trimmed.clone();
+                self.config.developer_mode = true;
+                self.session = Some(sess);
+                self.offline_account_draft.clear();
+                self.offline_account_error = None;
+                self.status_line = format!("Switched to offline account '{trimmed}'");
+                let _ = save_config(&self.paths, &self.config);
+            }
+            Err(e) => {
+                self.offline_account_error = Some(e.to_string());
+            }
+        }
+    }
+
+    fn switch_to_offline_account(&mut self, username: &str) {
+        if let Ok(sess) = offline_session(username) {
+            self.config.developer_mode = true;
+            self.config.developer_username = username.to_string();
+            self.session = Some(sess);
+            self.auth_error = None;
+            self.status_line = format!("Active account: {username} (Offline)");
+            let _ = save_config(&self.paths, &self.config);
+        }
+    }
+
+    fn switch_to_microsoft_account(&mut self) {
+        if let Some(msa) = self.saved_msa_session.clone() {
+            self.config.developer_mode = false;
+            self.status_line = format!("Active account: {} (Microsoft)", msa.username);
+            self.session = Some(msa);
+            self.auth_error = None;
+            let _ = save_config(&self.paths, &self.config);
+        }
+    }
+
+    fn remove_offline_account(&mut self, username: &str) {
+        self.config
+            .offline_accounts
+            .retain(|u| !u.eq_ignore_ascii_case(username));
+        let was_active = self.session.as_ref().is_some_and(|s| {
+            s.mode == AuthMode::DeveloperOffline && s.username.eq_ignore_ascii_case(username)
+        });
+        if was_active {
+            if let Some(next_off) = self.config.offline_accounts.first().cloned() {
+                self.config.developer_username = next_off.clone();
+                self.session = offline_session(&next_off).ok();
+            } else if let Some(msa) = self.saved_msa_session.clone() {
+                self.config.developer_mode = false;
+                self.session = Some(msa);
+            } else {
+                self.config.developer_username.clear();
+                self.session = None;
+            }
+        }
+        self.status_line = format!("Removed offline account '{username}'");
         let _ = save_config(&self.paths, &self.config);
     }
 
@@ -1968,83 +2072,52 @@ impl LeptonApp {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 6.0;
 
-                            if dev_on {
-                                // Single unified offline dev identity.
-                                let resp = theme::styled_text_edit(
-                                    ui,
-                                    &mut self.config.developer_username,
-                                    "Username",
-                                    ui.available_width(),
-                                );
-                                if resp.changed() {
-                                    let clamped: String = self
-                                        .config
-                                        .developer_username
-                                        .chars()
-                                        .take(16)
-                                        .collect();
-                                    self.config.developer_username = clamped;
-                                    self.refresh_developer_session();
-                                }
-                                let name = self.config.developer_username.trim();
-                                if !name.is_empty() {
-                                    let full_uuid = offline_uuid(name).to_string();
-                                    ui.label(
-                                        RichText::new(full_uuid)
-                                            .size(8.4)
-                                            .monospace()
-                                            .color(theme::TEXT_MUTED),
-                                    );
-                                }
-                            } else {
-                                // Sleek dark outlined Microsoft sign-in button / signed-in state.
-                                let mut sign_out = false;
+                            // Minimal active account status readout (account creation & switching live in Accounts tab).
+                            ui.horizontal(|ui| {
                                 match &self.session {
                                     Some(s) if s.mode == AuthMode::Microsoft => {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("●")
-                                                    .size(9.5)
-                                                    .color(theme::OK_GREEN),
-                                            );
-                                            ui.label(
+                                        ui.label(
+                                            RichText::new("●")
+                                                .size(9.5)
+                                                .color(theme::OK_GREEN),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
                                                 RichText::new(&s.username)
                                                     .size(12.0)
                                                     .strong()
                                                     .color(theme::TEXT_BRIGHT),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if theme::secondary_button(ui, "Sign out")
-                                                        .clicked()
-                                                    {
-                                                        sign_out = true;
-                                                    }
-                                                },
-                                            );
-                                        });
+                                            )
+                                            .truncate(),
+                                        );
                                     }
-                                    _ => {
-                                        let width = ui.available_width();
-                                        if theme::outline_accent_button(
-                                            ui,
-                                            "Sign in with Microsoft",
-                                            width,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.start_microsoft_login(ctx.clone());
-                                        }
+                                    Some(s) => {
+                                        ui.label(
+                                            RichText::new("●")
+                                                .size(9.5)
+                                                .color(theme::ACCENT_VIOLET),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&s.username)
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(196, 181, 253)),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                    None => {
+                                        ui.label(
+                                            RichText::new("No active account")
+                                                .size(11.5)
+                                                .color(theme::TEXT_DIM),
+                                        );
                                     }
                                 }
-                                if sign_out {
-                                    let _ = self.token_store.clear();
-                                    self.session = None;
-                                }
-                            }
+                            });
 
-                            // Subtle divider above Developer Mode toggle row.
+                            // Subtle divider above Offline Mode toggle row.
                             let (div_rect, _) = ui.allocate_exact_size(
                                 egui::vec2(ui.available_width(), 1.0),
                                 egui::Sense::hover(),
@@ -4234,122 +4307,25 @@ impl LeptonApp {
                 .color(theme::TEXT_BRIGHT),
         );
         ui.label(
-            RichText::new("Manage your Microsoft account and sign-in status.")
+            RichText::new("Add, switch, and manage Microsoft and offline accounts.")
                 .size(12.5)
                 .color(theme::TEXT_MUTED),
         );
 
         ui.add_space(6.0);
 
-        // Account & Authentication card (full width)
+        // Add Accounts card (Microsoft always available; Offline gated behind Offline Mode switch)
         theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("Account & Authentication")
+                RichText::new("Add Account")
                     .size(14.0)
                     .strong()
                     .color(theme::TEXT_BRIGHT),
             );
             ui.add_space(6.0);
 
-            if self.config.developer_mode {
-                let uname = self.config.developer_username.trim();
-                let uuid_str = if !uname.is_empty() {
-                    offline_uuid(uname).to_string()
-                } else {
-                    String::new()
-                };
-                theme::pill_frame(Color32::from_rgb(32, 24, 48), theme::ACCENT_VIOLET).show(
-                    ui,
-                    |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(
-                                "Offline Mode is active in the sidebar. Disable Offline Mode to sign in with a Microsoft account.",
-                            )
-                            .size(12.0)
-                            .color(Color32::from_rgb(196, 181, 253)),
-                        );
-                    },
-                );
-                if !uname.is_empty() {
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        self.draw_account_avatar(ui, uname);
-                        ui.add_space(8.0);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(uname)
-                                    .size(15.5)
-                                    .strong()
-                                    .color(theme::TEXT_BRIGHT),
-                            );
-                            ui.label(
-                                RichText::new("Offline Account")
-                                    .size(11.5)
-                                    .color(theme::TEXT_MUTED),
-                            );
-                            if !uuid_str.is_empty() {
-                                ui.label(
-                                    RichText::new(uuid_str)
-                                        .size(10.5)
-                                        .monospace()
-                                        .color(theme::TEXT_DIM),
-                                );
-                            }
-                        });
-                    });
-                }
-            } else if let Some(session) = self
-                .session
-                .as_ref()
-                .filter(|s| s.mode == AuthMode::Microsoft)
-                .cloned()
-            {
-                let mut sign_out = false;
-                ui.horizontal(|ui| {
-                    self.draw_account_avatar(ui, &session.username);
-                    ui.add_space(8.0);
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&session.username)
-                                    .size(16.0)
-                                    .strong()
-                                    .color(theme::TEXT_BRIGHT),
-                            );
-                            theme::pill_frame(
-                                Color32::from_rgb(16, 42, 34),
-                                Color32::from_rgb(38, 120, 92),
-                            )
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("● Microsoft Account")
-                                        .size(10.5)
-                                        .color(theme::OK_GREEN),
-                                );
-                            });
-                        });
-                        ui.label(
-                            RichText::new(session.uuid.to_string())
-                                .size(11.0)
-                                .monospace()
-                                .color(theme::TEXT_DIM),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::uninstall_button(ui, "Sign Out", 96.0).clicked() {
-                            sign_out = true;
-                        }
-                    });
-                });
-                if sign_out {
-                    let _ = self.token_store.clear();
-                    self.session = None;
-                    self.auth_status = Some("Signed out.".to_string());
-                    self.status_line = "Signed out".to_string();
-                }
-            } else if self.device_code_prompt.is_some() || self.auth_task.is_some() {
+            if self.device_code_prompt.is_some() || self.auth_task.is_some() {
                 if let Some(dc) = self.device_code_prompt.clone() {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -4418,24 +4394,63 @@ impl LeptonApp {
                     });
                 }
             } else {
-                ui.label(
-                    RichText::new(
-                        "Sign in with your Microsoft account to play Minecraft Java Edition and manage skins.",
+                ui.horizontal(|ui| {
+                    if theme::primary_button(
+                        ui,
+                        "Add Microsoft Account",
+                        egui::vec2(180.0, 32.0),
+                        true,
                     )
-                    .size(12.5)
-                    .color(theme::TEXT_MUTED),
-                );
-                ui.add_space(8.0);
-                if theme::primary_button(
-                    ui,
-                    "Sign in with Microsoft",
-                    egui::vec2(180.0, 34.0),
-                    true,
-                )
-                .clicked()
-                {
-                    self.start_microsoft_login(ctx.clone());
+                    .clicked()
+                    {
+                        self.start_microsoft_login(ctx.clone());
+                    }
+
+                    if !self.config.developer_mode {
+                        let _ = theme::primary_button(
+                            ui,
+                            "Add Offline Account",
+                            egui::vec2(156.0, 32.0),
+                            false,
+                        )
+                        .on_disabled_hover_text(
+                            "Enable Offline Mode in the bottom-left sidebar to add an offline account.",
+                        );
+                    }
+                });
+
+                if !self.config.developer_mode {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Enable Offline Mode in the bottom-left sidebar to add an offline account.")
+                            .size(11.5)
+                            .color(theme::TEXT_DIM),
+                    );
+                } else {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let resp = theme::styled_text_edit(
+                            ui,
+                            &mut self.offline_account_draft,
+                            "Offline username (1–16 chars)",
+                            220.0,
+                        );
+                        if resp.changed() {
+                            self.offline_account_draft =
+                                self.offline_account_draft.chars().take(16).collect();
+                            self.offline_account_error = None;
+                        }
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if theme::secondary_button(ui, "Add Offline Account").clicked() || enter {
+                            self.add_offline_account();
+                        }
+                    });
+                    if let Some(ref err) = self.offline_account_error {
+                        ui.label(RichText::new(err).size(11.5).color(theme::ERR_RED));
+                    }
                 }
+
                 if let Some(ref status) = self.auth_status {
                     ui.add_space(4.0);
                     ui.label(RichText::new(status).size(12.0).color(theme::TEXT_MUTED));
@@ -4466,6 +4481,231 @@ impl LeptonApp {
                 });
             }
         });
+
+        ui.add_space(8.0);
+
+        // Saved Accounts list (Microsoft + Offline)
+        let saved_offline = self.config.offline_accounts.clone();
+        let saved_msa = self.saved_msa_session.clone();
+        let total_accounts = usize::from(saved_msa.is_some()) + saved_offline.len();
+        ui.label(
+            RichText::new(format!("Saved Accounts ({total_accounts})"))
+                .size(14.5)
+                .strong()
+                .color(theme::TEXT_BRIGHT),
+        );
+
+        let mut switch_msa = false;
+        let mut sign_out_msa = false;
+        let mut switch_offline: Option<String> = None;
+        let mut remove_offline: Option<String> = None;
+
+        if total_accounts == 0 {
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("No accounts added yet.")
+                        .size(13.0)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new("Use Add Microsoft Account above, or enable Offline Mode to add an offline account.")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+        } else {
+            if let Some(msa) = saved_msa {
+                let is_active = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.mode == AuthMode::Microsoft && s.uuid == msa.uuid);
+                let border = if is_active {
+                    egui::Stroke::new(1.5_f32, theme::ACCENT_CYAN)
+                } else {
+                    egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+                };
+                egui::Frame::new()
+                    .fill(theme::BG_CARD)
+                    .stroke(border)
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            self.draw_account_avatar(ui, &msa.username);
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&msa.username)
+                                            .size(15.0)
+                                            .strong()
+                                            .color(theme::TEXT_BRIGHT),
+                                    );
+                                    theme::pill_frame(
+                                        Color32::from_rgb(16, 42, 34),
+                                        Color32::from_rgb(38, 120, 92),
+                                    )
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("Microsoft")
+                                                .size(10.5)
+                                                .color(theme::OK_GREEN),
+                                        );
+                                    });
+                                    if is_active {
+                                        theme::pill_frame(
+                                            Color32::from_rgb(20, 44, 62),
+                                            theme::ACCENT_CYAN,
+                                        )
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("Active")
+                                                    .size(10.5)
+                                                    .color(theme::ACCENT_CYAN),
+                                            );
+                                        });
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(msa.uuid.to_string())
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(theme::TEXT_DIM),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::uninstall_button(ui, "Sign Out", 88.0).clicked() {
+                                        sign_out_msa = true;
+                                    }
+                                    if !is_active {
+                                        ui.add_space(6.0);
+                                        if theme::secondary_button(ui, "Use").clicked() {
+                                            switch_msa = true;
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+
+            for uname in &saved_offline {
+                let is_active = self.session.as_ref().is_some_and(|s| {
+                    s.mode == AuthMode::DeveloperOffline && s.username.eq_ignore_ascii_case(uname)
+                });
+                let border = if is_active {
+                    egui::Stroke::new(1.5_f32, theme::ACCENT_VIOLET)
+                } else {
+                    egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+                };
+                let uuid_str = offline_uuid(uname).to_string();
+                egui::Frame::new()
+                    .fill(theme::BG_CARD)
+                    .stroke(border)
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            self.draw_account_avatar(ui, uname);
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(uname)
+                                            .size(15.0)
+                                            .strong()
+                                            .color(theme::TEXT_BRIGHT),
+                                    );
+                                    theme::pill_frame(
+                                        Color32::from_rgb(32, 24, 48),
+                                        theme::ACCENT_VIOLET,
+                                    )
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("Offline")
+                                                .size(10.5)
+                                                .color(Color32::from_rgb(196, 181, 253)),
+                                        );
+                                    });
+                                    if is_active {
+                                        theme::pill_frame(
+                                            Color32::from_rgb(20, 44, 62),
+                                            theme::ACCENT_CYAN,
+                                        )
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("Active")
+                                                    .size(10.5)
+                                                    .color(theme::ACCENT_CYAN),
+                                            );
+                                        });
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(uuid_str)
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(theme::TEXT_DIM),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::uninstall_button(ui, "Remove", 88.0).clicked() {
+                                        remove_offline = Some(uname.clone());
+                                    }
+                                    if !is_active {
+                                        ui.add_space(6.0);
+                                        let can_use = self.config.developer_mode;
+                                        ui.add_enabled_ui(can_use, |ui| {
+                                            let resp = theme::secondary_button(ui, "Use");
+                                            let resp = if can_use {
+                                                resp
+                                            } else {
+                                                resp.on_disabled_hover_text(
+                                                    "Enable Offline Mode to switch to an offline account.",
+                                                )
+                                            };
+                                            if resp.clicked() {
+                                                switch_offline = Some(uname.clone());
+                                            }
+                                        });
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
+        }
+
+        if sign_out_msa {
+            let _ = self.token_store.clear();
+            let was_active = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.mode == AuthMode::Microsoft);
+            self.saved_msa_session = None;
+            if was_active {
+                self.session = None;
+            }
+            self.auth_status = Some("Signed out of Microsoft account.".to_string());
+            self.status_line = "Signed out".to_string();
+        }
+        if switch_msa {
+            self.switch_to_microsoft_account();
+        }
+        if let Some(uname) = switch_offline {
+            self.switch_to_offline_account(&uname);
+        }
+        if let Some(uname) = remove_offline {
+            self.remove_offline_account(&uname);
+        }
     }
 
     fn draw_account_avatar(&self, ui: &mut egui::Ui, username: &str) {
