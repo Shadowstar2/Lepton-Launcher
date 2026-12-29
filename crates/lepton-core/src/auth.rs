@@ -10,7 +10,10 @@ use rand::RngCore;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::time::Duration as StdDuration;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration as StdDuration, Instant};
 use uuid::Uuid;
 
 const MSA_DEVICE_CODE_URL: &str =
@@ -81,14 +84,257 @@ impl PkceChallenge {
     }
 
     pub fn build_authorize_url(&self, client_id: &str) -> String {
+        self.build_authorize_url_with_redirect(client_id, MSA_REDIRECT_URI)
+    }
+
+    pub fn build_authorize_url_with_redirect(&self, client_id: &str, redirect_uri: &str) -> String {
         format!(
-            "{MSA_AUTHORIZE_URL}?client_id={}&response_type=code&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+            "{MSA_AUTHORIZE_URL}?client_id={}&response_type=code&redirect_uri={}&response_mode=query&scope={}&state={}&code_challenge={}&code_challenge_method=S256&prompt=select_account",
             urlencoding_minimal(client_id),
-            urlencoding_minimal(MSA_REDIRECT_URI),
+            urlencoding_minimal(redirect_uri),
             urlencoding_minimal(MSA_OAUTH_SCOPES),
             urlencoding_minimal(&self.state),
             urlencoding_minimal(&self.challenge),
         )
+    }
+}
+
+/// One-shot loopback listener bound to `127.0.0.1:0` for OAuth 2.0 Authorization Code + PKCE.
+pub struct PkceLoopbackListener {
+    listener: TcpListener,
+    port: u16,
+    redirect_uri: String,
+}
+
+impl PkceLoopbackListener {
+    pub fn bind() -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| {
+            LeptonError::Auth(format!(
+                "Could not bind local loopback port for browser sign-in: {e}"
+            ))
+        })?;
+        listener.set_nonblocking(true).map_err(|e| {
+            LeptonError::Auth(format!("Could not configure loopback socket: {e}"))
+        })?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| LeptonError::Auth(format!("Could not read loopback port: {e}")))?
+            .port();
+        let redirect_uri = format!("http://localhost:{port}/callback");
+        Ok(Self {
+            listener,
+            port,
+            redirect_uri,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn redirect_uri(&self) -> &str {
+        &self.redirect_uri
+    }
+
+    /// Waits for the single `/callback` request, validates `state`, serves a minimal dark-mode
+    /// completion page, closes the listener, and returns the authorization `code`.
+    pub fn wait_for_callback(
+        self,
+        expected_state: &str,
+        cancel: &AtomicBool,
+        timeout: StdDuration,
+    ) -> Result<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(LeptonError::Auth("Sign-in canceled.".to_string()));
+            }
+            if Instant::now() >= deadline {
+                return Err(LeptonError::DeviceFlowExpired(
+                    "Timed out waiting for browser sign-in.".to_string(),
+                ));
+            }
+
+            match self.listener.accept() {
+                Ok((mut stream, _addr)) => {
+                    let _ = stream.set_read_timeout(Some(StdDuration::from_secs(5)));
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("");
+
+                    // Ignore stray browser requests like /favicon.ico and keep waiting.
+                    let (path, query) = match target.split_once('?') {
+                        Some((p, q)) => (p, q),
+                        None => (target, ""),
+                    };
+                    if path != "/callback" && path != "/" {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.flush();
+                        continue;
+                    }
+
+                    let params = parse_query_params(query);
+                    let err_param = params
+                        .iter()
+                        .find(|(k, _)| k == "error")
+                        .map(|(_, v)| v.clone());
+                    if let Some(err_code) = err_param {
+                        let desc = params
+                            .iter()
+                            .find(|(k, _)| k == "error_description")
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_else(|| err_code.clone());
+                        let _ = write_html_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "Sign-in failed",
+                            &format!(
+                                "Microsoft returned an error: {} — you can close this tab and return to Lepton Launcher.",
+                                html_escape(&desc)
+                            ),
+                        );
+                        return Err(LeptonError::Auth(format!(
+                            "Microsoft OAuth error ({err_code}): {desc}"
+                        )));
+                    }
+
+                    let state = params
+                        .iter()
+                        .find(|(k, _)| k == "state")
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or("");
+                    if state != expected_state {
+                        let _ = write_html_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "Sign-in blocked",
+                            "Security state mismatch (CSRF check failed). You can close this tab and try again in Lepton Launcher.",
+                        );
+                        return Err(LeptonError::Auth(
+                            "OAuth state mismatch — sign-in aborted for security. Please try again."
+                                .to_string(),
+                        ));
+                    }
+
+                    let Some(code) = params
+                        .iter()
+                        .find(|(k, _)| k == "code")
+                        .map(|(_, v)| v.clone())
+                        .filter(|s| !s.is_empty())
+                    else {
+                        let _ = write_html_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "Missing authorization code",
+                            "No authorization code was received. You can close this tab and return to Lepton Launcher.",
+                        );
+                        return Err(LeptonError::Auth(
+                            "OAuth callback did not include an authorization code.".to_string(),
+                        ));
+                    };
+
+                    let _ = write_html_response(
+                        &mut stream,
+                        "200 OK",
+                        "Sign-in complete",
+                        "Sign-in complete — you can close this tab and return to Lepton Launcher.",
+                    );
+                    return Ok(code);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(StdDuration::from_millis(50));
+                }
+                Err(e) => {
+                    return Err(LeptonError::Auth(format!(
+                        "Loopback listener error during sign-in: {e}"
+                    )));
+                }
+            }
+        }
+    }
+}
+
+fn write_html_response(
+    stream: &mut impl Write,
+    status: &str,
+    title: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    let body = format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{title} — Lepton Launcher</title>\
+         <style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
+         background:#0F1115;color:#F1F5F9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;}}\
+         .card{{max-width:420px;padding:28px 32px;background:#161920;border:1px solid #262B36;border-radius:12px;text-align:center;}}\
+         h1{{margin:0 0 10px;font-size:20px;color:#38BDF8;}}p{{margin:0;font-size:14px;line-height:1.5;color:#94A3B8;}}</style>\
+         </head><body><div class=\"card\"><h1>{title}</h1><p>{message}</p></div></body></html>"
+    );
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes())?;
+    stream.flush()
+}
+
+fn html_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn parse_query_params(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) => (percent_decode(k), percent_decode(v)),
+            None => (percent_decode(pair), String::new()),
+        })
+        .collect()
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -272,11 +518,22 @@ impl AuthClient {
         ))
     }
 
-    /// Optional loopback PKCE token exchange (`http://localhost` public client flow).
+    /// Loopback PKCE token exchange (`http://localhost` public client flow).
     pub async fn exchange_pkce_code(
         &self,
         code: &str,
         verifier: &str,
+    ) -> Result<MsaTokenResponse> {
+        self.exchange_pkce_code_with_redirect(code, verifier, MSA_REDIRECT_URI)
+            .await
+    }
+
+    /// Loopback PKCE token exchange with an explicit `http://localhost:<port>/callback` URI.
+    pub async fn exchange_pkce_code_with_redirect(
+        &self,
+        code: &str,
+        verifier: &str,
+        redirect_uri: &str,
     ) -> Result<MsaTokenResponse> {
         let resp = self
             .http
@@ -285,7 +542,7 @@ impl AuthClient {
                 ("grant_type", "authorization_code"),
                 ("client_id", self.client_id.as_str()),
                 ("code", code),
-                ("redirect_uri", MSA_REDIRECT_URI),
+                ("redirect_uri", redirect_uri),
                 ("code_verifier", verifier),
                 ("scope", MSA_OAUTH_SCOPES),
             ])
@@ -594,9 +851,69 @@ mod tests {
     #[test]
     fn pkce_challenge_builds_valid_localhost_url() {
         let pkce = PkceChallenge::generate();
-        let url = pkce.build_authorize_url("1ddd72bd-4e17-44cc-b5e2-c7e4a56c70e6");
+        assert!(pkce.verifier.len() >= 43 && pkce.verifier.len() <= 128);
+        let url = pkce.build_authorize_url_with_redirect(
+            "1ddd72bd-4e17-44cc-b5e2-c7e4a56c70e6",
+            "http://localhost:54321/callback",
+        );
         assert!(url.contains("1ddd72bd-4e17-44cc-b5e2-c7e4a56c70e6"));
-        assert!(url.contains("http%3A%2F%2Flocalhost"));
+        assert!(url.contains("http%3A%2F%2Flocalhost%3A54321%2Fcallback"));
+        assert!(url.contains("response_mode=query"));
         assert!(url.contains("code_challenge_method=S256"));
+        assert!(url.contains("prompt=select_account"));
+    }
+
+    #[test]
+    fn parse_query_params_decodes_codes_and_errors() {
+        let params = parse_query_params(
+            "code=M.C501_SN1%2Babc&state=xyz&error_description=User+denied+access",
+        );
+        assert_eq!(params[0], ("code".to_string(), "M.C501_SN1+abc".to_string()));
+        assert_eq!(params[1], ("state".to_string(), "xyz".to_string()));
+        assert_eq!(
+            params[2],
+            ("error_description".to_string(), "User denied access".to_string())
+        );
+    }
+
+    #[test]
+    fn pkce_loopback_validates_code_and_rejects_state_mismatch() {
+        use std::net::TcpStream;
+
+        // Valid callback round-trip
+        let listener = PkceLoopbackListener::bind().unwrap();
+        let port = listener.port();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_clone = std::sync::Arc::clone(&cancel);
+        let waiter = std::thread::spawn(move || {
+            listener.wait_for_callback("good-state", &cancel_clone, StdDuration::from_secs(3))
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .write_all(b"GET /callback?code=TESTCODE123&state=good-state HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        let _ = client.read_to_string(&mut resp);
+        assert!(resp.contains("Sign-in complete"));
+        assert_eq!(waiter.join().unwrap().unwrap(), "TESTCODE123");
+
+        // Mismatched state is rejected
+        let listener2 = PkceLoopbackListener::bind().unwrap();
+        let port2 = listener2.port();
+        let cancel2 = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel2_clone = std::sync::Arc::clone(&cancel2);
+        let waiter2 = std::thread::spawn(move || {
+            listener2.wait_for_callback("expected", &cancel2_clone, StdDuration::from_secs(3))
+        });
+
+        let mut client2 = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+        client2
+            .write_all(b"GET /callback?code=TESTCODE123&state=wrong HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut resp2 = String::new();
+        let _ = client2.read_to_string(&mut resp2);
+        assert!(resp2.contains("state mismatch"));
+        assert!(waiter2.join().unwrap().is_err());
     }
 }

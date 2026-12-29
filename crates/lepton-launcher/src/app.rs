@@ -15,7 +15,10 @@ use lepton_abi::{
     InstanceConfig, LauncherConfig, LeptonError, ModLoader, ModSearchHit, SystemMemoryInfo,
     VersionSummary, DAEMON_MEMORY_BUDGET_MB, TOTAL_MEMORY_BUDGET_MB,
 };
-use lepton_core::auth::{offline_session, offline_uuid, AuthClient, DeviceCodeResponse};
+use lepton_core::auth::{
+    offline_session, offline_uuid, AuthClient, DeviceCodeResponse, PkceChallenge,
+    PkceLoopbackListener,
+};
 use lepton_core::handoff::{spawn_and_handoff_cancellable, terminate_process};
 use lepton_core::instance::{
     create_instance, delete_instance, list_instances, load_config,
@@ -291,6 +294,8 @@ pub struct LeptonApp {
     auth_error: Option<String>,
     auth_status: Option<String>,
     auth_task: Option<tokio::task::JoinHandle<()>>,
+    auth_cancel_flag: Option<Arc<AtomicBool>>,
+    pkce_authorize_url: Option<String>,
     device_code_prompt: Option<DeviceCodeResponse>,
     saved_msa_session: Option<AccountSession>,
     offline_account_draft: String,
@@ -472,6 +477,8 @@ impl LeptonApp {
             auth_error: None,
             auth_status: None,
             auth_task: None,
+            auth_cancel_flag: None,
+            pkce_authorize_url: None,
             device_code_prompt: None,
             saved_msa_session,
             offline_account_draft: String::new(),
@@ -539,10 +546,12 @@ impl LeptonApp {
                     let _ = save_config(&self.paths, &self.config);
                     self.session = Some(session);
                     self.device_code_prompt = None;
+                    self.pkce_authorize_url = None;
                     self.allowlist_notice = None;
                     self.auth_error = None;
                     self.auth_status = None;
                     self.auth_task = None;
+                    self.auth_cancel_flag = None;
                     self.busy_label = None;
                 }
                 WorkerEvent::AuthAllowlistPending(msg) => {
@@ -550,6 +559,8 @@ impl LeptonApp {
                     self.auth_error = None;
                     self.auth_status = None;
                     self.auth_task = None;
+                    self.auth_cancel_flag = None;
+                    self.pkce_authorize_url = None;
                     self.device_code_prompt = None;
                     self.busy_label = None;
                     self.status_line =
@@ -557,9 +568,18 @@ impl LeptonApp {
                             .to_string();
                 }
                 WorkerEvent::AuthFailed(err) => {
+                    let was_canceled = self
+                        .auth_cancel_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::SeqCst));
+                    if was_canceled {
+                        continue;
+                    }
                     self.auth_error = Some(err.clone());
                     self.auth_status = None;
                     self.auth_task = None;
+                    self.auth_cancel_flag = None;
+                    self.pkce_authorize_url = None;
                     self.device_code_prompt = None;
                     self.busy_label = None;
                     self.status_line = format!("Authentication failed: {err}");
@@ -1573,9 +1593,13 @@ impl LeptonApp {
     }
 
     fn cancel_microsoft_login(&mut self) {
+        if let Some(flag) = self.auth_cancel_flag.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
         if let Some(handle) = self.auth_task.take() {
             handle.abort();
         }
+        self.pkce_authorize_url = None;
         self.device_code_prompt = None;
         self.busy_label = None;
         self.auth_error = None;
@@ -1583,10 +1607,129 @@ impl LeptonApp {
         self.status_line = "Sign-in canceled".to_string();
     }
 
-    fn start_microsoft_login(&mut self, ctx: egui::Context) {
+    fn start_microsoft_pkce_login(&mut self, ctx: egui::Context) {
+        if let Some(prev_flag) = self.auth_cancel_flag.take() {
+            prev_flag.store(true, Ordering::SeqCst);
+        }
         if let Some(prev) = self.auth_task.take() {
             prev.abort();
         }
+        self.auth_error = None;
+        self.allowlist_notice = None;
+        self.device_code_prompt = None;
+        self.active_page = ActivePage::Accounts;
+
+        let listener = match PkceLoopbackListener::bind() {
+            Ok(l) => l,
+            Err(e) => {
+                self.auth_error = Some(format!(
+                    "{e} You can click \"Use Device Code instead\" below."
+                ));
+                self.status_line = format!("Browser sign-in unavailable: {e}");
+                return;
+            }
+        };
+
+        let auth = AuthClient::new(self.http.clone());
+        let pkce = PkceChallenge::generate();
+        let redirect_uri = listener.redirect_uri().to_string();
+        let authorize_url = pkce.build_authorize_url_with_redirect(auth.client_id(), &redirect_uri);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let task_cancel = Arc::clone(&cancel_flag);
+        let expected_state = pkce.state.clone();
+        let verifier = pkce.verifier.clone();
+        let tx = self.tx.clone();
+
+        if let Err(e) = open::that(&authorize_url) {
+            self.auth_status = Some(format!(
+                "Could not auto-open browser ({e}) — click Re-open Browser."
+            ));
+        } else {
+            self.auth_status = Some("Waiting for browser sign-in…".to_string());
+        }
+        self.busy_label = Some("Waiting for browser sign-in…".to_string());
+        self.status_line = "Waiting for Microsoft browser sign-in…".to_string();
+        self.pkce_authorize_url = Some(authorize_url);
+        self.auth_cancel_flag = Some(cancel_flag);
+
+        let handle = self.rt.spawn(async move {
+            let wait_cancel = Arc::clone(&task_cancel);
+            let cb_res = tokio::task::spawn_blocking(move || {
+                listener.wait_for_callback(
+                    &expected_state,
+                    &wait_cancel,
+                    Duration::from_secs(300),
+                )
+            })
+            .await;
+
+            if task_cancel.load(Ordering::SeqCst) {
+                return;
+            }
+
+            let code = match cb_res {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    let _ = tx.send(WorkerEvent::AuthFailed(e.to_string()));
+                    ctx.request_repaint();
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::AuthFailed(format!(
+                        "Loopback task panicked: {e}"
+                    )));
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+
+            let msa_token = match auth
+                .exchange_pkce_code_with_redirect(&code, &verifier, &redirect_uri)
+                .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    if !task_cancel.load(Ordering::SeqCst) {
+                        let _ = tx.send(WorkerEvent::AuthFailed(e.to_string()));
+                        ctx.request_repaint();
+                    }
+                    return;
+                }
+            };
+
+            if task_cancel.load(Ordering::SeqCst) {
+                return;
+            }
+
+            match auth.complete_microsoft_chain(&msa_token).await {
+                Ok(session) => {
+                    let _ = tx.send(WorkerEvent::AuthSucceeded(session));
+                }
+                Err(LeptonError::MojangAllowlistPending) => {
+                    let _ = tx.send(WorkerEvent::AuthAllowlistPending(
+                        LeptonError::MojangAllowlistPending.to_string(),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::AuthFailed(e.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+        self.auth_task = Some(handle);
+    }
+
+    fn start_microsoft_login(&mut self, ctx: egui::Context) {
+        if let Some(prev_flag) = self.auth_cancel_flag.take() {
+            prev_flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(prev) = self.auth_task.take() {
+            prev.abort();
+        }
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let task_cancel = Arc::clone(&cancel_flag);
+        self.auth_cancel_flag = Some(cancel_flag);
+        self.pkce_authorize_url = None;
         self.busy_label = Some("Starting Microsoft OAuth...".to_string());
         self.auth_error = None;
         self.allowlist_notice = None;
@@ -1600,22 +1743,32 @@ impl LeptonApp {
             let dc = match auth.start_device_code_flow().await {
                 Ok(dc) => dc,
                 Err(e) => {
-                    let _ = tx.send(WorkerEvent::AuthFailed(e.to_string()));
-                    ctx.request_repaint();
+                    if !task_cancel.load(Ordering::SeqCst) {
+                        let _ = tx.send(WorkerEvent::AuthFailed(e.to_string()));
+                        ctx.request_repaint();
+                    }
                     return;
                 }
             };
+            if task_cancel.load(Ordering::SeqCst) {
+                return;
+            }
             let _ = tx.send(WorkerEvent::DeviceCodeReady(dc.clone()));
             ctx.request_repaint();
 
             let msa_token = match auth.poll_device_code_token(&dc).await {
                 Ok(t) => t,
                 Err(e) => {
-                    let _ = tx.send(WorkerEvent::AuthFailed(e.to_string()));
-                    ctx.request_repaint();
+                    if !task_cancel.load(Ordering::SeqCst) {
+                        let _ = tx.send(WorkerEvent::AuthFailed(e.to_string()));
+                        ctx.request_repaint();
+                    }
                     return;
                 }
             };
+            if task_cancel.load(Ordering::SeqCst) {
+                return;
+            }
 
             match auth.complete_microsoft_chain(&msa_token).await {
                 Ok(session) => {
@@ -4325,8 +4478,50 @@ impl LeptonApp {
             );
             ui.add_space(6.0);
 
-            if self.device_code_prompt.is_some() || self.auth_task.is_some() {
-                if let Some(dc) = self.device_code_prompt.clone() {
+            if self.pkce_authorize_url.is_some()
+                || self.device_code_prompt.is_some()
+                || self.auth_task.is_some()
+            {
+                if let Some(auth_url) = self.pkce_authorize_url.clone() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Waiting for browser sign-in…")
+                                .size(13.0)
+                                .strong()
+                                .color(theme::ACCENT_CYAN),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Complete sign-in in your browser. You will be redirected back automatically.",
+                        )
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if theme::primary_button(
+                            ui,
+                            "Re-open Browser",
+                            egui::vec2(142.0, 30.0),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            let _ = open::that(&auth_url);
+                        }
+                        if theme::danger_action_button(ui, "Cancel", egui::vec2(84.0, 30.0))
+                            .clicked()
+                        {
+                            self.cancel_microsoft_login();
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if theme::secondary_button(ui, "Use Device Code instead").clicked() {
+                        self.start_microsoft_login(ctx.clone());
+                    }
+                } else if let Some(dc) = self.device_code_prompt.clone() {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Enter code in browser:")
@@ -4370,6 +4565,13 @@ impl LeptonApp {
                             self.cancel_microsoft_login();
                         }
                     });
+                    if let Some(ref status) = self.auth_status {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(status).size(12.0).color(theme::ACCENT_CYAN));
+                        });
+                    }
                 } else {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -4385,14 +4587,6 @@ impl LeptonApp {
                         }
                     });
                 }
-
-                if let Some(ref status) = self.auth_status {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new(status).size(12.0).color(theme::ACCENT_CYAN));
-                    });
-                }
             } else {
                 ui.horizontal(|ui| {
                     if theme::primary_button(
@@ -4403,7 +4597,7 @@ impl LeptonApp {
                     )
                     .clicked()
                     {
-                        self.start_microsoft_login(ctx.clone());
+                        self.start_microsoft_pkce_login(ctx.clone());
                     }
 
                     if !self.config.developer_mode {
@@ -4418,6 +4612,11 @@ impl LeptonApp {
                         );
                     }
                 });
+
+                ui.add_space(4.0);
+                if theme::secondary_button(ui, "Use Device Code instead").clicked() {
+                    self.start_microsoft_login(ctx.clone());
+                }
 
                 if !self.config.developer_mode {
                     ui.add_space(4.0);
