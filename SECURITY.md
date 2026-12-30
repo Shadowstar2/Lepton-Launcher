@@ -6,8 +6,8 @@ Only the latest release on the current minor line receives security updates:
 
 | Version | Supported |
 | --- | --- |
-| `1.0.x` (latest) | Yes |
-| `< 1.0.0` | No |
+| `0.x` (latest) | Yes |
+| Earlier releases | No |
 
 ## Reporting a Vulnerability
 

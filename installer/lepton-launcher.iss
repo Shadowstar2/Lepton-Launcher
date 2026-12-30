@@ -2,7 +2,7 @@
 ; Build with: installer\build-installer.ps1
 
 #define MyAppName "Lepton Launcher"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "0.1.0"
 #define MyAppPublisher "Shadowstar2"
 #define MyAppURL "https://github.com/Shadowstar2/Lepton-Launcher"
 #define MyAppExeName "lepton-launcher.exe"

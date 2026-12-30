@@ -48,10 +48,11 @@ cargo build --release --workspace
 ```
 
 > **Note:** On release builds, `lepton-launcher` looks for `lepton-daemon` next to its own executable (or in `PATH`).
+> Launcher settings, accounts, and instances are stored under `%APPDATA%\Lepton Launcher\` on Windows, with automatic one-time migration from legacy `%LOCALAPPDATA%\lepton\LeptonLauncher\data\` and `%APPDATA%\lepton\LeptonLauncher\`.
 
 ## Versioning & Commits
 
-- Workspace version: `1.0.0` (first release tag: `v1.0.0`).
+- Workspace version: `0.1.0` (first release tag: `v0.1.0`).
 - Commit history follows [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `chore:`, `refactor:`, `docs:`).
 
 ## Disclaimer
