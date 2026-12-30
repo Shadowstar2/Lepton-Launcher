@@ -11,9 +11,9 @@ import net.minecraft.text.Text;
 import org.lwjgl.glfw.GLFW;
 
 /**
- * Compact Lunar/Dawn-inspired Right-Shift overlay menu exposing all 8 QoL HUD modules
- * (with per-module {@code BG} toggles), the Freelook perspective module, and a slim
- * Tab List Scale slider with click-to-type numeric entry.
+ * Compact flagship-style Right-Shift overlay menu exposing all HUD modules, Freelook,
+ * Tab List Scale slider, and an individual settings gear button on every module opening
+ * a dedicated per-module configuration panel right inside the same modal.
  */
 public final class LeptonHudScreen extends Screen {
     private static final int CARD_W = 276;
@@ -44,6 +44,13 @@ public final class LeptonHudScreen extends Screen {
             GLFW.GLFW_KEY_KP_5, GLFW.GLFW_KEY_KP_6, GLFW.GLFW_KEY_KP_7, GLFW.GLFW_KEY_KP_8, GLFW.GLFW_KEY_KP_9
     };
 
+    private enum ActiveSlider {
+        NONE,
+        TAB_SCALE,
+        MODULE_SCALE,
+        FREELOOK_SENS
+    }
+
     private boolean wasLeftDown = true;
     private boolean wasRightShiftDown = true;
     private boolean wasEscDown = true;
@@ -52,9 +59,10 @@ public final class LeptonHudScreen extends Screen {
     private final boolean[] wasDigitDown = new boolean[10];
     private final boolean[] wasNumpadDown = new boolean[10];
 
-    private boolean draggingTabSlider = false;
+    private ActiveSlider activeSlider = ActiveSlider.NONE;
     private boolean editingTabValue = false;
     private String tabInputBuffer = "";
+    private HudModule editingModule = null;
 
     public LeptonHudScreen() {
         super(Text.literal("Lepton HUD"));
@@ -67,9 +75,10 @@ public final class LeptonHudScreen extends Screen {
 
     @Override
     public void removed() {
-        this.draggingTabSlider = false;
+        this.activeSlider = ActiveSlider.NONE;
         this.editingTabValue = false;
         this.tabInputBuffer = "";
+        this.editingModule = null;
         LeptonHudInteraction.resetTransientState();
         super.removed();
     }
@@ -105,6 +114,10 @@ public final class LeptonHudScreen extends Screen {
             } else {
                 pollTabInputKeys(handle);
             }
+        } else if (escPressed && this.editingModule != null) {
+            LeptonHudConfig.get().save();
+            this.editingModule = null;
+            this.activeSlider = ActiveSlider.NONE;
         } else if (rshiftPressed || escPressed) {
             LeptonHudConfig.get().save();
             mc.setScreen(null);
@@ -119,20 +132,47 @@ public final class LeptonHudScreen extends Screen {
         ctx.fill(0, 0, this.width, this.height, 0x4D080B10);
 
         // Direct interactive drag & corner-scale layer behind/around the centered settings card.
-        LeptonHudInteraction.renderAndInteract(ctx, mc, mouseX, mouseY, overCard || this.draggingTabSlider);
+        LeptonHudInteraction.renderAndInteract(
+                ctx,
+                mc,
+                mouseX,
+                mouseY,
+                overCard || this.activeSlider != ActiveSlider.NONE
+        );
 
         // Isolate settings card + controls inside a clean identity matrix scope.
         boolean pushed = LeptonTheme.pushScaled(ctx, 0.0f, 0.0f, 1.0f);
         try {
-            renderSettingsCard(ctx, mc, cx, cy, mouseX, mouseY, leftPressed, leftDown, leftReleased, shiftHeld);
+            if (this.editingModule != null) {
+                renderModuleSettingsPanel(
+                        ctx,
+                        mc,
+                        this.editingModule,
+                        cx,
+                        cy,
+                        mouseX,
+                        mouseY,
+                        leftPressed,
+                        leftDown,
+                        leftReleased,
+                        shiftHeld
+                );
+            } else {
+                renderMainPanel(ctx, mc, cx, cy, mouseX, mouseY, leftPressed, leftDown, leftReleased, shiftHeld);
+            }
         } finally {
             if (pushed) {
                 LeptonTheme.popScaled(ctx);
             }
         }
+
+        if (leftReleased && this.activeSlider != ActiveSlider.NONE) {
+            this.activeSlider = ActiveSlider.NONE;
+            LeptonHudConfig.get().save();
+        }
     }
 
-    private void renderSettingsCard(
+    private void renderMainPanel(
             DrawContext ctx,
             MinecraftClient mc,
             int cx,
@@ -145,11 +185,9 @@ public final class LeptonHudScreen extends Screen {
             boolean shiftHeld
     ) {
         int padX = 8;
-
-        // Compact sleek card container
         LeptonTheme.drawModernCard(ctx, cx, cy, CARD_W, CARD_H, 0xE60D1119, TILE_BORDER);
 
-        // Slim header bar with subtle RShift pill badge and thin divider
+        // Slim header bar with subtle RShift badge and thin divider
         ctx.fill(cx + 10, cy + 8, cx + 12, cy + 16, LeptonTheme.ACCENT_CYAN);
         LeptonTheme.drawText(
                 ctx,
@@ -176,7 +214,7 @@ public final class LeptonHudScreen extends Screen {
         );
         ctx.fill(cx + padX, cy + 23, cx + CARD_W - padX, cy + 24, TILE_BORDER);
 
-        // 2-column × 4-row compact HUD module grid
+        // 2-column × 4-row compact HUD module grid with individual settings gear button
         LeptonHudConfig cfg = LeptonHudConfig.get();
         int colGap = 4;
         int rowGap = 3;
@@ -208,49 +246,33 @@ public final class LeptonHudScreen extends Screen {
                     false
             );
 
-            // Sleek pill switch (18x9)
+            // Switch + individual settings gear button
             int swW = 18;
             int swH = 9;
             int swX = rx + colW - swW - 5;
             int swY = ry + (rowH - swH) / 2;
             LeptonTheme.drawPillSwitch(ctx, swX, swY, swW, swH, mcfg.enabled);
 
-            // Tiny BG chip right beside switch (16x11) — omitted for Saturation hunger-bar overlay
-            boolean bgHover = false;
-            if (mod != HudModule.SATURATION) {
-                int bgW = 16;
-                int bgH = 11;
-                int bgX = swX - bgW - 3;
-                int bgY = ry + (rowH - bgH) / 2;
-                bgHover = hit(bgX, bgY, bgW, bgH, mouseX, mouseY);
-                int bgFill = mcfg.showBackground ? 0xFF1A293B : (bgHover ? 0xCC1B2433 : 0xFF0E131B);
-                int bgBorder = bgHover
-                        ? LeptonTheme.ACCENT_CYAN
-                        : (mcfg.showBackground ? 0x7338BDF8 : TILE_BORDER);
-                int bgFg = mcfg.showBackground ? LeptonTheme.TEXT_PRIMARY : LeptonTheme.TEXT_DIM;
-                LeptonTheme.drawModernCard(ctx, bgX, bgY, bgW, bgH, bgFill, bgBorder);
-                LeptonTheme.drawCenteredText(
-                        ctx,
-                        this.textRenderer,
-                        Text.literal("BG"),
-                        bgX + bgW / 2,
-                        bgY + 2,
-                        bgFg,
-                        false
-                );
-            }
+            int gearW = 13;
+            int gearH = 13;
+            int gearX = swX - gearW - 3;
+            int gearY = ry + (rowH - gearH) / 2;
+            boolean gearHover = drawGearButton(ctx, gearX, gearY, gearW, gearH, mouseX, mouseY);
 
             if (leftPressed && hovered) {
-                if (bgHover) {
-                    mcfg.showBackground = !mcfg.showBackground;
+                if (gearHover) {
+                    this.editingModule = mod;
+                    this.editingTabValue = false;
+                    this.tabInputBuffer = "";
                 } else {
                     mcfg.enabled = !mcfg.enabled;
+                    cfg.save();
                 }
-                cfg.save();
+                return;
             }
         }
 
-        // Full-width row 5: Freelook (Perspective) with bound key badge + pill switch
+        // Full-width row 5: Freelook (Perspective) with bound key badge + gear button + switch
         int flY = gridTopY + 4 * (rowH + rowGap);
         int flW = CARD_W - padX * 2;
         int flX = cx + padX;
@@ -274,7 +296,7 @@ public final class LeptonHudScreen extends Screen {
                 flCfg.enabled ? LeptonTheme.TEXT_PRIMARY : LeptonTheme.TEXT_MUTED,
                 false
         );
-        String flSub = "Hold";
+        String flSub = cfg.freelookToggleMode ? "Toggle" : "Hold";
         int flSubX = flX + 54;
         LeptonTheme.drawText(
                 ctx,
@@ -300,10 +322,19 @@ public final class LeptonHudScreen extends Screen {
                 flCfg.enabled ? LeptonTheme.ACCENT_CYAN : LeptonTheme.TEXT_MUTED,
                 false
         );
-        LeptonTheme.drawPillSwitch(ctx, flX + flW - 18 - 5, flY + (rowH - 9) / 2, 18, 9, flCfg.enabled);
+        int flSwX = flX + flW - 18 - 5;
+        LeptonTheme.drawPillSwitch(ctx, flSwX, flY + (rowH - 9) / 2, 18, 9, flCfg.enabled);
+        boolean flGearHover = drawGearButton(ctx, flSwX - 13 - 3, flY + (rowH - 13) / 2, 13, 13, mouseX, mouseY);
         if (leftPressed && flHover) {
-            flCfg.enabled = !flCfg.enabled;
-            cfg.save();
+            if (flGearHover) {
+                this.editingModule = HudModule.FREELOOK;
+                this.editingTabValue = false;
+                this.tabInputBuffer = "";
+            } else {
+                flCfg.enabled = !flCfg.enabled;
+                cfg.save();
+            }
+            return;
         }
 
         // Slim single-line Tab List Scale bar (label + slider track + [Auto] + typeable [NN%])
@@ -311,9 +342,9 @@ public final class LeptonHudScreen extends Screen {
         int tabW = CARD_W - padX * 2;
         int tabX = cx + padX;
         int tabH = 24;
-        renderTabScaleBar(ctx, mc, cfg, tabX, tabY, tabW, tabH, mouseX, mouseY, leftPressed, leftDown, leftReleased, shiftHeld);
+        renderTabScaleBar(ctx, mc, cfg, tabX, tabY, tabW, tabH, mouseX, mouseY, leftPressed, leftDown, shiftHeld);
 
-        // Compact, crisp footer toolbar: [Reset]  [Done]
+        // Compact footer toolbar: [Reset]  [Done]
         int btnY = tabY + tabH + 5;
         int btnH = 18;
         int btnGap = 6;
@@ -323,7 +354,7 @@ public final class LeptonHudScreen extends Screen {
         int doneW = CARD_W - padX * 2 - resetW - btnGap;
 
         if (drawFooterButton(ctx, resetX, btnY, resetW, btnH, "Reset", false, mouseX, mouseY) && leftPressed) {
-            this.draggingTabSlider = false;
+            this.activeSlider = ActiveSlider.NONE;
             this.editingTabValue = false;
             this.tabInputBuffer = "";
             cfg.resetDefaults();
@@ -335,6 +366,466 @@ public final class LeptonHudScreen extends Screen {
             }
             cfg.save();
             mc.setScreen(null);
+        }
+    }
+
+    private void renderModuleSettingsPanel(
+            DrawContext ctx,
+            MinecraftClient mc,
+            HudModule mod,
+            int cx,
+            int cy,
+            int mouseX,
+            int mouseY,
+            boolean leftPressed,
+            boolean leftDown,
+            boolean leftReleased,
+            boolean shiftHeld
+    ) {
+        int padX = 8;
+        int rowW = CARD_W - padX * 2;
+        int rowX = cx + padX;
+        LeptonHudConfig cfg = LeptonHudConfig.get();
+        ModuleConfig mcfg = cfg.module(mod);
+
+        LeptonTheme.drawModernCard(ctx, cx, cy, CARD_W, CARD_H, 0xE60D1119, TILE_BORDER);
+
+        // Header: [<] [Module Name]  ...................  [switch]
+        int backX = cx + padX;
+        int backY = cy + 5;
+        int backW = 16;
+        int backH = 14;
+        boolean backHover = hit(backX, backY, backW, backH, mouseX, mouseY);
+        LeptonTheme.drawRoundedBox(
+                ctx,
+                backX,
+                backY,
+                backW,
+                backH,
+                backHover ? 0xCC222B3B : 0xFF161D29,
+                backHover ? LeptonTheme.ACCENT_CYAN : TILE_BORDER
+        );
+        LeptonTheme.drawCenteredText(
+                ctx,
+                this.textRenderer,
+                Text.literal("<"),
+                backX + backW / 2,
+                backY + 3,
+                backHover ? LeptonTheme.TEXT_PRIMARY : LeptonTheme.TEXT_MUTED,
+                false
+        );
+        if (leftPressed && backHover) {
+            cfg.save();
+            this.editingModule = null;
+            this.activeSlider = ActiveSlider.NONE;
+            return;
+        }
+
+        LeptonTheme.drawText(
+                ctx,
+                this.textRenderer,
+                Text.literal(mod.displayName.toUpperCase()),
+                backX + backW + 6,
+                cy + 8,
+                LeptonTheme.TEXT_PRIMARY,
+                false
+        );
+
+        int headSwX = cx + CARD_W - padX - 18;
+        int headSwY = cy + 7;
+        LeptonTheme.drawPillSwitch(ctx, headSwX, headSwY, 18, 9, mcfg.enabled);
+        if (leftPressed && hit(headSwX - 2, headSwY - 2, 22, 13, mouseX, mouseY)) {
+            mcfg.enabled = !mcfg.enabled;
+            cfg.save();
+        }
+        ctx.fill(cx + padX, cy + 23, cx + CARD_W - padX, cy + 24, TILE_BORDER);
+
+        // Option rows tailored per module
+        int y = cy + 30;
+        int rowH = 20;
+        int gap = 4;
+
+        switch (mod) {
+            case FPS, PING, CPS -> {
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Background Card", mcfg.showBackground, mouseX, mouseY) && leftPressed) {
+                    mcfg.showBackground = !mcfg.showBackground;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                String unitLabel = switch (mod) {
+                    case FPS -> "Show \"FPS\" Unit";
+                    case PING -> "Show \"ms\" Unit";
+                    default -> "Show \"CPS\" Unit";
+                };
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, unitLabel, mcfg.showLabel, mouseX, mouseY) && leftPressed) {
+                    mcfg.showLabel = !mcfg.showLabel;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                y += renderModuleScaleRow(ctx, rowX, y, rowW, rowH, mcfg, mouseX, mouseY, leftPressed, leftDown, shiftHeld) + gap;
+                if (mod != HudModule.PING) {
+                    renderAccentRow(ctx, rowX, y, rowW, rowH, mod, mcfg, cfg, mouseX, mouseY, leftPressed);
+                }
+            }
+            case SATURATION -> {
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Soft Inner Sheen", mcfg.showFill, mouseX, mouseY) && leftPressed) {
+                    mcfg.showFill = !mcfg.showFill;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                renderAccentRow(ctx, rowX, y, rowW, rowH, mod, mcfg, cfg, mouseX, mouseY, leftPressed);
+                y += rowH + gap + 4;
+                LeptonTheme.drawText(
+                        ctx,
+                        this.textRenderer,
+                        Text.literal("Overlays the vanilla hunger bar in Survival/Adventure."),
+                        rowX + 2,
+                        y,
+                        LeptonTheme.TEXT_DIM,
+                        false
+                );
+            }
+            case POTION_EFFECTS -> {
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Background Card", mcfg.showBackground, mouseX, mouseY) && leftPressed) {
+                    mcfg.showBackground = !mcfg.showBackground;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Show Effect Icons", mcfg.showIcons, mouseX, mouseY) && leftPressed) {
+                    mcfg.showIcons = !mcfg.showIcons;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Show Duration Timer", mcfg.showLabel, mouseX, mouseY) && leftPressed) {
+                    mcfg.showLabel = !mcfg.showLabel;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                renderModuleScaleRow(ctx, rowX, y, rowW, rowH, mcfg, mouseX, mouseY, leftPressed, leftDown, shiftHeld);
+            }
+            case COORDINATES -> {
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Background Card", mcfg.showBackground, mouseX, mouseY) && leftPressed) {
+                    mcfg.showBackground = !mcfg.showBackground;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Show Facing & Biome", mcfg.showMeta, mouseX, mouseY) && leftPressed) {
+                    mcfg.showMeta = !mcfg.showMeta;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                renderModuleScaleRow(ctx, rowX, y, rowW, rowH, mcfg, mouseX, mouseY, leftPressed, leftDown, shiftHeld);
+            }
+            case KEYSTROKES -> {
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Background Card", mcfg.showBackground, mouseX, mouseY) && leftPressed) {
+                    mcfg.showBackground = !mcfg.showBackground;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Show LMB / RMB", mcfg.showMouse, mouseX, mouseY) && leftPressed) {
+                    mcfg.showMouse = !mcfg.showMouse;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Show Space Bar", mcfg.showSpace, mouseX, mouseY) && leftPressed) {
+                    mcfg.showSpace = !mcfg.showSpace;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                y += renderModuleScaleRow(ctx, rowX, y, rowW, rowH, mcfg, mouseX, mouseY, leftPressed, leftDown, shiftHeld) + gap;
+                renderAccentRow(ctx, rowX, y, rowW, rowH, mod, mcfg, cfg, mouseX, mouseY, leftPressed);
+            }
+            case ARMOR_STATUS -> {
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Background Card", mcfg.showBackground, mouseX, mouseY) && leftPressed) {
+                    mcfg.showBackground = !mcfg.showBackground;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Show Held Item", mcfg.showHeldItem, mouseX, mouseY) && leftPressed) {
+                    mcfg.showHeldItem = !mcfg.showHeldItem;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Show Durability Bar", mcfg.showDurabilityBar, mouseX, mouseY) && leftPressed) {
+                    mcfg.showDurabilityBar = !mcfg.showDurabilityBar;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                renderModuleScaleRow(ctx, rowX, y, rowW, rowH, mcfg, mouseX, mouseY, leftPressed, leftDown, shiftHeld);
+            }
+            case FREELOOK -> {
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Toggle Mode (vs Hold)", cfg.freelookToggleMode, mouseX, mouseY) && leftPressed) {
+                    cfg.freelookToggleMode = !cfg.freelookToggleMode;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                if (drawToggleRow(ctx, rowX, y, rowW, rowH, "Invert Vertical (Y)", cfg.freelookInvertY, mouseX, mouseY) && leftPressed) {
+                    cfg.freelookInvertY = !cfg.freelookInvertY;
+                    cfg.save();
+                }
+                y += rowH + gap;
+                y += renderGenericSliderRow(
+                        ctx,
+                        rowX,
+                        y,
+                        rowW,
+                        rowH,
+                        "Sensitivity",
+                        cfg.freelookSensitivity,
+                        0.2f,
+                        2.5f,
+                        ActiveSlider.FREELOOK_SENS,
+                        String.format("%.2f\u00D7", cfg.freelookSensitivity),
+                        mouseX,
+                        mouseY,
+                        leftPressed,
+                        leftDown,
+                        shiftHeld,
+                        val -> cfg.freelookSensitivity = LeptonHudConfig.clampFreelookSensitivity(val)
+                ) + gap;
+                LeptonTheme.drawText(
+                        ctx,
+                        this.textRenderer,
+                        Text.literal("Key: " + FreelookController.getBoundKeyLabel() + "  (rebind in Controls > Key Binds)"),
+                        rowX + 2,
+                        y + 4,
+                        LeptonTheme.TEXT_DIM,
+                        false
+                );
+            }
+        }
+
+        // Compact footer: [Reset Module]  [Back]
+        int btnY = cy + CARD_H - 26;
+        int btnH = 18;
+        int btnGap = 6;
+        int resetW = (rowW - btnGap) / 2;
+        int doneX = rowX + resetW + btnGap;
+        int doneW = rowW - resetW - btnGap;
+
+        if (drawFooterButton(ctx, rowX, btnY, resetW, btnH, "Reset Module", false, mouseX, mouseY) && leftPressed) {
+            this.activeSlider = ActiveSlider.NONE;
+            cfg.resetModule(mod);
+            return;
+        }
+        if (drawFooterButton(ctx, doneX, btnY, doneW, btnH, "Done", true, mouseX, mouseY) && leftPressed) {
+            cfg.save();
+            this.editingModule = null;
+            this.activeSlider = ActiveSlider.NONE;
+        }
+    }
+
+    private boolean drawGearButton(DrawContext ctx, int x, int y, int w, int h, int mx, int my) {
+        boolean hovered = hit(x, y, w, h, mx, my);
+        int bg = hovered ? 0xCC222E40 : 0xFF141A25;
+        int border = hovered ? LeptonTheme.ACCENT_CYAN : TILE_BORDER;
+        int iconCol = hovered ? LeptonTheme.ACCENT_CYAN : LeptonTheme.TEXT_MUTED;
+        LeptonTheme.drawRoundedBox(ctx, x, y, w, h, bg, border);
+        int cx = x + w / 2;
+        int cy = y + h / 2;
+        LeptonTheme.drawGearIcon(ctx, cx, cy, iconCol);
+        // Inner dark pinhole matching button background
+        ctx.fill(cx, cy, cx + 1, cy + 1, bg);
+        return hovered;
+    }
+
+    private boolean drawToggleRow(
+            DrawContext ctx,
+            int x,
+            int y,
+            int w,
+            int h,
+            String label,
+            boolean value,
+            int mx,
+            int my
+    ) {
+        boolean hovered = hit(x, y, w, h, mx, my);
+        LeptonTheme.drawModernCard(
+                ctx,
+                x,
+                y,
+                w,
+                h,
+                hovered ? TILE_BG_HOVER : TILE_BG,
+                hovered ? LeptonTheme.HUD_ACCENT_BORDER : TILE_BORDER
+        );
+        LeptonTheme.drawText(
+                ctx,
+                this.textRenderer,
+                Text.literal(label),
+                x + 6,
+                y + (h - this.textRenderer.fontHeight) / 2 + 1,
+                value ? LeptonTheme.TEXT_PRIMARY : LeptonTheme.TEXT_MUTED,
+                false
+        );
+        LeptonTheme.drawPillSwitch(ctx, x + w - 18 - 5, y + (h - 9) / 2, 18, 9, value);
+        return hovered;
+    }
+
+    private int renderModuleScaleRow(
+            DrawContext ctx,
+            int x,
+            int y,
+            int w,
+            int h,
+            ModuleConfig mcfg,
+            int mx,
+            int my,
+            boolean leftPressed,
+            boolean leftDown,
+            boolean shiftHeld
+    ) {
+        return renderGenericSliderRow(
+                ctx,
+                x,
+                y,
+                w,
+                h,
+                "Scale",
+                mcfg.scale,
+                LeptonHudConfig.MIN_SCALE,
+                LeptonHudConfig.MAX_SCALE,
+                ActiveSlider.MODULE_SCALE,
+                Math.round(mcfg.scale * 100.0f) + "%",
+                mx,
+                my,
+                leftPressed,
+                leftDown,
+                shiftHeld,
+                val -> mcfg.scale = LeptonHudConfig.clampScale(val)
+        );
+    }
+
+    @FunctionalInterface
+    private interface FloatSetter {
+        void accept(float val);
+    }
+
+    private int renderGenericSliderRow(
+            DrawContext ctx,
+            int x,
+            int y,
+            int w,
+            int h,
+            String label,
+            float value,
+            float min,
+            float max,
+            ActiveSlider sliderId,
+            String badge,
+            int mx,
+            int my,
+            boolean leftPressed,
+            boolean leftDown,
+            boolean shiftHeld,
+            FloatSetter setter
+    ) {
+        LeptonTheme.drawModernCard(ctx, x, y, w, h, TILE_BG, TILE_BORDER);
+        LeptonTheme.drawText(
+                ctx,
+                this.textRenderer,
+                Text.literal(label),
+                x + 6,
+                y + (h - this.textRenderer.fontHeight) / 2 + 1,
+                LeptonTheme.TEXT_MUTED,
+                false
+        );
+        int valW = Math.max(30, this.textRenderer.getWidth(badge) + 8);
+        int valX = x + w - 5 - valW;
+        LeptonTheme.drawCenteredText(
+                ctx,
+                this.textRenderer,
+                Text.literal(badge),
+                valX + valW / 2,
+                y + (h - this.textRenderer.fontHeight) / 2 + 1,
+                LeptonTheme.ACCENT_CYAN,
+                false
+        );
+
+        int trackX = x + 66;
+        int trackW = Math.max(40, valX - 6 - trackX);
+        int trackY = y + h / 2 - 2;
+        int trackH = 4;
+        boolean sliderHit = hit(trackX - 3, trackY - 6, trackW + 6, trackH + 12, mx, my);
+
+        if (leftPressed && sliderHit) {
+            this.activeSlider = sliderId;
+        }
+        float cur = value;
+        if (this.activeSlider == sliderId && leftDown) {
+            float t = Math.max(0.0f, Math.min(1.0f, (mx - trackX) / (float) trackW));
+            float next = min + t * (max - min);
+            if (shiftHeld) {
+                next = Math.round(next / 0.05f) * 0.05f;
+            }
+            cur = Math.max(min, Math.min(max, next));
+            setter.accept(cur);
+        }
+
+        float norm = Math.max(0.0f, Math.min(1.0f, (cur - min) / (max - min)));
+        int fillW = Math.round(norm * trackW);
+        LeptonTheme.drawRoundedBox(ctx, trackX, trackY, trackW, trackH, 0xFF1A2230, 0xFF283244);
+        if (fillW > 0) {
+            ctx.fill(trackX + 1, trackY + 1, trackX + Math.min(trackW - 1, Math.max(2, fillW)), trackY + trackH - 1, LeptonTheme.ACCENT_CYAN);
+        }
+        int knobW = (this.activeSlider == sliderId || sliderHit) ? 5 : 4;
+        int knobH = (this.activeSlider == sliderId || sliderHit) ? 10 : 8;
+        LeptonTheme.drawRoundedBox(
+                ctx,
+                trackX + fillW - knobW / 2,
+                trackY + trackH / 2 - knobH / 2,
+                knobW,
+                knobH,
+                0xFFFFFFFF,
+                (this.activeSlider == sliderId || sliderHit) ? LeptonTheme.ACCENT_CYAN : 0xFF0B111B
+        );
+        return h;
+    }
+
+    private void renderAccentRow(
+            DrawContext ctx,
+            int x,
+            int y,
+            int w,
+            int h,
+            HudModule mod,
+            ModuleConfig mcfg,
+            LeptonHudConfig cfg,
+            int mx,
+            int my,
+            boolean leftPressed
+    ) {
+        LeptonTheme.drawModernCard(ctx, x, y, w, h, TILE_BG, TILE_BORDER);
+        LeptonTheme.drawText(
+                ctx,
+                this.textRenderer,
+                Text.literal("Accent Color"),
+                x + 6,
+                y + (h - this.textRenderer.fontHeight) / 2 + 1,
+                LeptonTheme.TEXT_MUTED,
+                false
+        );
+
+        int current = LeptonHudConfig.resolvedAccent(mod, mcfg);
+        int[] presets = LeptonHudConfig.ACCENT_PRESETS;
+        int swSize = 11;
+        int gap = 4;
+        int totalW = presets.length * swSize + (presets.length - 1) * gap;
+        int startX = x + w - 6 - totalW;
+        int sy = y + (h - swSize) / 2;
+
+        for (int i = 0; i < presets.length; i++) {
+            int col = presets[i];
+            int sx = startX + i * (swSize + gap);
+            boolean selected = col == current;
+            boolean hovered = hit(sx - 1, sy - 1, swSize + 2, swSize + 2, mx, my);
+            int border = selected ? 0xFFFFFFFF : (hovered ? LeptonTheme.ACCENT_CYAN : 0x40000000);
+            LeptonTheme.drawRoundedBox(ctx, sx, sy, swSize, swSize, col, border);
+            if (leftPressed && hovered) {
+                mcfg.accentColor = col;
+                cfg.save();
+            }
         }
     }
 
@@ -350,7 +841,6 @@ public final class LeptonHudScreen extends Screen {
             int mouseY,
             boolean leftPressed,
             boolean leftDown,
-            boolean leftReleased,
             boolean shiftHeld
     ) {
         boolean isAuto = cfg.tabListScale <= 0.0f;
@@ -359,7 +849,6 @@ public final class LeptonHudScreen extends Screen {
 
         LeptonTheme.drawModernCard(ctx, x, y, w, h, TILE_BG, TILE_BORDER);
 
-        // Left label
         LeptonTheme.drawText(
                 ctx,
                 this.textRenderer,
@@ -370,7 +859,6 @@ public final class LeptonHudScreen extends Screen {
                 false
         );
 
-        // Right controls: [Auto] pill + editable [NN%] box
         int valBoxW = 32;
         int valBoxH = 13;
         int valBoxX = x + w - 5 - valBoxW;
@@ -431,7 +919,6 @@ public final class LeptonHudScreen extends Screen {
             }
         }
 
-        // Slim horizontal slider track between label and right controls
         int trackX = x + 56;
         int trackW = Math.max(40, autoX - 7 - trackX);
         int trackY = y + h / 2 - 2;
@@ -439,13 +926,13 @@ public final class LeptonHudScreen extends Screen {
         boolean sliderHit = hit(trackX - 3, trackY - 6, trackW + 6, trackH + 12, mouseX, mouseY);
 
         if (leftPressed && sliderHit && !autoHover && !valHover) {
-            this.draggingTabSlider = true;
+            this.activeSlider = ActiveSlider.TAB_SCALE;
             if (this.editingTabValue) {
                 this.editingTabValue = false;
                 this.tabInputBuffer = "";
             }
         }
-        if (this.draggingTabSlider && leftDown) {
+        if (this.activeSlider == ActiveSlider.TAB_SCALE && leftDown) {
             float t = Math.max(0.0f, Math.min(1.0f, (mouseX - trackX) / (float) trackW));
             float rawScale = LeptonHudConfig.TAB_MIN_SCALE
                     + t * (LeptonHudConfig.TAB_MAX_SCALE - LeptonHudConfig.TAB_MIN_SCALE);
@@ -456,10 +943,6 @@ public final class LeptonHudScreen extends Screen {
             cfg.tabListScale = LeptonHudConfig.clampTabScale(pct / 100.0f);
             effective = cfg.tabListScale;
             isAuto = false;
-        }
-        if (this.draggingTabSlider && leftReleased) {
-            this.draggingTabSlider = false;
-            cfg.save();
         }
 
         float norm = (effective - LeptonHudConfig.TAB_MIN_SCALE)
@@ -473,13 +956,12 @@ public final class LeptonHudScreen extends Screen {
             ctx.fill(trackX + 1, trackY + 1, trackX + Math.min(trackW - 1, Math.max(2, fillW)), trackY + trackH - 1, activeFill);
         }
 
-        // Sleek crisp vertical slider thumb (no pixel-circle knob).
-        int knobW = (this.draggingTabSlider || sliderHit) ? 5 : 4;
-        int knobH = (this.draggingTabSlider || sliderHit) ? 10 : 8;
+        int knobW = (this.activeSlider == ActiveSlider.TAB_SCALE || sliderHit) ? 5 : 4;
+        int knobH = (this.activeSlider == ActiveSlider.TAB_SCALE || sliderHit) ? 10 : 8;
         int knobX = trackX + fillW - knobW / 2;
         int knobY = trackY + trackH / 2 - knobH / 2;
-        int knobFill = (this.draggingTabSlider || sliderHit) ? 0xFFFFFFFF : (isAuto ? 0xFF94A3B8 : 0xFFE2E8F0);
-        int knobBorder = (this.draggingTabSlider || sliderHit) ? LeptonTheme.ACCENT_CYAN : 0xFF0B111B;
+        int knobFill = (this.activeSlider == ActiveSlider.TAB_SCALE || sliderHit) ? 0xFFFFFFFF : (isAuto ? 0xFF94A3B8 : 0xFFE2E8F0);
+        int knobBorder = (this.activeSlider == ActiveSlider.TAB_SCALE || sliderHit) ? LeptonTheme.ACCENT_CYAN : 0xFF0B111B;
         LeptonTheme.drawRoundedBox(ctx, knobX, knobY, knobW, knobH, knobFill, knobBorder);
     }
 

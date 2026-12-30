@@ -455,6 +455,18 @@ public final class LeptonTheme {
         ctx.fill(knobX, knobY, knobX + knobSize, knobY + knobSize, knobColor);
     }
 
+    /** Draws a crisp 7x7 vector gear icon centered in {@code (cx, cy)} (zero font-glyph dependency). */
+    public static void drawGearIcon(DrawContext ctx, int cx, int cy, int color) {
+        // Core 5x5 ring
+        ctx.fill(cx - 2, cy - 2, cx + 3, cy + 3, color);
+        // Cut center 1x1 hole (subtle dark tint handled by caller filling box behind)
+        // 4 cardinal teeth extending 1px outward
+        ctx.fill(cx, cy - 3, cx + 1, cy - 2, color);
+        ctx.fill(cx, cy + 3, cx + 1, cy + 4, color);
+        ctx.fill(cx - 3, cy, cx - 2, cy + 1, color);
+        ctx.fill(cx + 3, cy, cx + 4, cy + 1, color);
+    }
+
     /**
      * Return-type-agnostic wrapper for {@code Window.getScaleFactor()} ({@code method_4495}),
      * avoiding {@code NoSuchMethodError} when the return type changed from {@code double}

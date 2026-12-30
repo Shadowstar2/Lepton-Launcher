@@ -32,6 +32,7 @@ public final class FreelookController {
 
     private static volatile KeyBinding keyBinding = null;
     private static boolean active = false;
+    private static boolean wasKeyDown = false;
     private static float cameraYaw = 0.0f;
     private static float cameraPitch = 0.0f;
     private static Perspective previousPerspective = Perspective.FIRST_PERSON;
@@ -117,25 +118,37 @@ public final class FreelookController {
         return fallback;
     }
 
-    /** Updates Freelook hold state every rendered frame and restores perspective cleanly on release. */
+    /** Updates Freelook hold/toggle state every rendered frame and restores perspective cleanly on exit. */
     public static void update(MinecraftClient mc) {
         if (mc == null || mc.options == null) {
             return;
         }
-        boolean canUse = LeptonHudConfig.get().freelook.enabled
+        LeptonHudConfig cfg = LeptonHudConfig.get();
+        boolean canUse = cfg.freelook.enabled
                 && mc.player != null
                 && mc.world != null
                 && mc.currentScreen == null;
 
-        boolean held = canUse && isKeyHeld(mc);
+        boolean keyDown = canUse && isKeyHeld(mc);
+        boolean keyPressed = keyDown && !wasKeyDown;
+        wasKeyDown = keyDown;
 
-        if (held && !active) {
+        boolean shouldBeActive;
+        if (!canUse) {
+            shouldBeActive = false;
+        } else if (cfg.freelookToggleMode) {
+            shouldBeActive = keyPressed ? !active : active;
+        } else {
+            shouldBeActive = keyDown;
+        }
+
+        if (shouldBeActive && !active) {
             previousPerspective = mc.options.getPerspective();
             cameraYaw = mc.player.getYaw();
             cameraPitch = MathHelper.clamp(mc.player.getPitch(), -90.0f, 90.0f);
             mc.options.setPerspective(Perspective.THIRD_PERSON_BACK);
             active = true;
-        } else if (!held && active) {
+        } else if (!shouldBeActive && active) {
             active = false;
             if (previousPerspective != null) {
                 mc.options.setPerspective(previousPerspective);
@@ -176,8 +189,11 @@ public final class FreelookController {
 
     /** Redirects vanilla mouse deltas (already scaled by sensitivity & invert-Y) into camera orbit angles. */
     public static void addLookDelta(double cursorDeltaX, double cursorDeltaY) {
-        cameraPitch = MathHelper.clamp(cameraPitch + (float) (cursorDeltaY * 0.15), -90.0f, 90.0f);
-        cameraYaw += (float) (cursorDeltaX * 0.15);
+        LeptonHudConfig cfg = LeptonHudConfig.get();
+        float sens = LeptonHudConfig.clampFreelookSensitivity(cfg.freelookSensitivity);
+        float ySign = cfg.freelookInvertY ? -1.0f : 1.0f;
+        cameraPitch = MathHelper.clamp(cameraPitch + (float) (cursorDeltaY * 0.15) * sens * ySign, -90.0f, 90.0f);
+        cameraYaw += (float) (cursorDeltaX * 0.15) * sens;
     }
 
     /** Returns a compact uppercase display badge for the currently bound Freelook key. */

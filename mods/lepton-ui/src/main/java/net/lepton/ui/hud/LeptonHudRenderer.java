@@ -37,9 +37,7 @@ public final class LeptonHudRenderer {
     private static final int COLOR_GOOD = 0xFF4ADE80;
     private static final int COLOR_WARN = 0xFFFBBF24;
     private static final int COLOR_BAD = 0xFFF87171;
-    private static final int COLOR_SAT_FULL = 0xFFFACC15;   // #facc15
     private static final int COLOR_SAT_HALF = 0xFFEAB308;   // #eab308
-    private static final int COLOR_SAT_TINT = 0x26FACC15;   // subtle ~15% gold sheen
 
     // Keystroke colors
     private static final int BG_KEY_IDLE = 0x990C1018;
@@ -129,7 +127,7 @@ public final class LeptonHudRenderer {
             allBounds.add(renderFps(ctx, mc, tr, cfg.fps, sw, sh, interactive && highlighted == HudModule.FPS));
         }
         if (cfg.saturation.enabled) {
-            renderSaturationOverlay(ctx, mc, sw, sh);
+            renderSaturationOverlay(ctx, mc, cfg.saturation, sw, sh);
         }
         if (cfg.potionEffects.enabled) {
             allBounds.add(renderPotionEffects(ctx, mc, tr, cfg.potionEffects, sw, sh, interactive, interactive && highlighted == HudModule.POTION_EFFECTS));
@@ -162,34 +160,39 @@ public final class LeptonHudRenderer {
             boolean accent
     ) {
         String value = Integer.toString(mc.getCurrentFps());
-        String unit = " FPS";
+        String unit = mod.showLabel ? " FPS" : "";
+        int accentCol = LeptonHudConfig.resolvedAccent(HudModule.FPS, mod);
         int baseW = tr.getWidth(value) + tr.getWidth(unit) + 20;
         int baseH = 18;
         return drawScaled(ctx, HudModule.FPS, mod, baseW, baseH, sw, sh, (ox, oy) -> {
             drawModuleCard(ctx, ox, oy, baseW, baseH, mod.showBackground, LeptonTheme.HUD_CARD_BG, accent);
-            ctx.fill(ox + 6, oy + 7, ox + 10, oy + 11, LeptonTheme.ACCENT_CYAN);
+            ctx.fill(ox + 6, oy + 7, ox + 10, oy + 11, accentCol);
             int vx = ox + 14;
             LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(value), vx, oy + 5, LeptonTheme.TEXT_PRIMARY);
-            LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(unit), vx + tr.getWidth(value), oy + 5, LeptonTheme.TEXT_MUTED);
+            if (!unit.isEmpty()) {
+                LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(unit), vx + tr.getWidth(value), oy + 5, LeptonTheme.TEXT_MUTED);
+            }
         });
     }
 
     /**
      * Renders an AppleSkin/Lunar-style golden saturation outline directly over Minecraft's
      * vanilla hunger bar (`right = sw / 2 + 91`, `y = sh - 39`, 10 drumsticks × 8px step).
-     * Hidden in Creative/Spectator or when riding a living mount that replaces the hunger bar.
+     * Uses {@code interactionManager.hasStatusBars()} (never removed {@code isCreative()})
+     * for full compatibility across Minecraft 1.21.4–1.21.11+.
      */
     private static void renderSaturationOverlay(
             DrawContext ctx,
             MinecraftClient mc,
+            ModuleConfig mod,
             int sw,
             int sh
     ) {
-        if (mc.player == null) {
+        if (mc.player == null || mc.interactionManager == null) {
             return;
         }
         try {
-            if (mc.player.isCreative() || mc.player.isSpectator()) {
+            if (!mc.interactionManager.hasStatusBars()) {
                 return;
             }
             if (mc.player.getVehicle() instanceof LivingEntity) {
@@ -200,6 +203,10 @@ public final class LeptonHudRenderer {
                 return;
             }
 
+            int fullCol = LeptonHudConfig.resolvedAccent(HudModule.SATURATION, mod);
+            int halfCol = fullCol == LeptonHudConfig.DEFAULT_SAT_COLOR ? COLOR_SAT_HALF : fullCol;
+            int tintCol = mod.showFill ? ((0x26 << 24) | (fullCol & 0x00FFFFFF)) : 0;
+
             int right = sw / 2 + 91;
             int y = sh - 39;
             for (int i = 0; i < 10; i++) {
@@ -209,20 +216,24 @@ public final class LeptonHudRenderer {
                 }
                 int x = right - i * 8 - 9;
                 if (rem >= 1.99f) {
-                    // Crisp razor-sharp 9x9 golden box frame + subtle translucent gold tint.
-                    ctx.fill(x + 1, y + 1, x + 8, y + 8, COLOR_SAT_TINT);
-                    ctx.fill(x, y, x + 9, y + 1, COLOR_SAT_FULL);
-                    ctx.fill(x, y + 8, x + 9, y + 9, COLOR_SAT_FULL);
-                    ctx.fill(x, y + 1, x + 1, y + 8, COLOR_SAT_FULL);
-                    ctx.fill(x + 8, y + 1, x + 9, y + 8, COLOR_SAT_FULL);
+                    // Crisp razor-sharp 9x9 golden box frame + optional soft translucent sheen.
+                    if (tintCol != 0) {
+                        ctx.fill(x + 1, y + 1, x + 8, y + 8, tintCol);
+                    }
+                    ctx.fill(x, y, x + 9, y + 1, fullCol);
+                    ctx.fill(x, y + 8, x + 9, y + 9, fullCol);
+                    ctx.fill(x, y + 1, x + 1, y + 8, fullCol);
+                    ctx.fill(x + 8, y + 1, x + 9, y + 8, fullCol);
                 } else {
                     // Crisp right-half amber box frame (matching vanilla half drumsticks).
                     int left = rem >= 1.0f ? (x + 4) : (x + 5);
-                    ctx.fill(left + 1, y + 1, x + 8, y + 8, COLOR_SAT_TINT);
-                    ctx.fill(left, y, x + 9, y + 1, COLOR_SAT_HALF);
-                    ctx.fill(left, y + 8, x + 9, y + 9, COLOR_SAT_HALF);
-                    ctx.fill(left, y + 1, left + 1, y + 8, COLOR_SAT_HALF);
-                    ctx.fill(x + 8, y + 1, x + 9, y + 8, COLOR_SAT_HALF);
+                    if (tintCol != 0) {
+                        ctx.fill(left + 1, y + 1, x + 8, y + 8, tintCol);
+                    }
+                    ctx.fill(left, y, x + 9, y + 1, halfCol);
+                    ctx.fill(left, y + 8, x + 9, y + 9, halfCol);
+                    ctx.fill(left, y + 1, left + 1, y + 8, halfCol);
+                    ctx.fill(x + 8, y + 1, x + 9, y + 8, halfCol);
                 }
             }
         } catch (Throwable ignored) {
@@ -290,38 +301,47 @@ public final class LeptonHudRenderer {
         }
 
         int rowH = 14;
-        int iconSize = 11;
+        int iconSize = mod.showIcons ? 11 : 0;
+        int iconGap = mod.showIcons ? 5 : 4;
         int maxNameW = 0;
         int maxTimeW = 0;
         for (int i = 0; i < names.size(); i++) {
             maxNameW = Math.max(maxNameW, tr.getWidth(names.get(i)));
-            maxTimeW = Math.max(maxTimeW, tr.getWidth(timers.get(i)));
+            if (mod.showLabel) {
+                maxTimeW = Math.max(maxTimeW, tr.getWidth(timers.get(i)));
+            }
         }
-        int baseW = 5 + iconSize + 5 + maxNameW + 8 + maxTimeW + 5;
+        int baseW = 5 + iconSize + iconGap + maxNameW + (mod.showLabel ? (8 + maxTimeW) : 0) + 5;
         int baseH = names.size() * rowH + 6;
 
         return drawScaled(ctx, HudModule.POTION_EFFECTS, mod, baseW, baseH, sw, sh, (ox, oy) -> {
             drawModuleCard(ctx, ox, oy, baseW, baseH, mod.showBackground, LeptonTheme.HUD_CARD_BG_SOFT, accent);
             for (int i = 0; i < names.size(); i++) {
                 int ry = oy + 3 + i * rowH;
-                int iconX = ox + 5;
-                int iconY = ry + (rowH - iconSize) / 2;
-                Identifier iconId = icons.get(i);
-                boolean drewIcon = iconId != null && LeptonTheme.drawTexture(ctx, iconId, iconX, iconY, iconSize, iconSize);
-                if (!drewIcon) {
-                    ctx.fill(iconX + 3, ry + 5, iconX + 7, ry + 9, colors.get(i));
+                int textX = ox + 5;
+                if (mod.showIcons) {
+                    int iconX = ox + 5;
+                    int iconY = ry + (rowH - iconSize) / 2;
+                    Identifier iconId = icons.get(i);
+                    boolean drewIcon = iconId != null && LeptonTheme.drawTexture(ctx, iconId, iconX, iconY, iconSize, iconSize);
+                    if (!drewIcon) {
+                        ctx.fill(iconX + 3, ry + 5, iconX + 7, ry + 9, colors.get(i));
+                    }
+                    textX = iconX + iconSize + iconGap;
                 }
                 int textY = ry + (rowH - tr.fontHeight) / 2 + 1;
-                LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(names.get(i)), iconX + iconSize + 5, textY, LeptonTheme.TEXT_PRIMARY);
-                String t = timers.get(i);
-                LeptonTheme.drawTextWithShadow(
-                        ctx,
-                        tr,
-                        Text.literal(t),
-                        ox + baseW - 5 - tr.getWidth(t),
-                        textY,
-                        LeptonTheme.TEXT_MUTED
-                );
+                LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(names.get(i)), textX, textY, LeptonTheme.TEXT_PRIMARY);
+                if (mod.showLabel) {
+                    String t = timers.get(i);
+                    LeptonTheme.drawTextWithShadow(
+                            ctx,
+                            tr,
+                            Text.literal(t),
+                            ox + baseW - 5 - tr.getWidth(t),
+                            textY,
+                            LeptonTheme.TEXT_MUTED
+                    );
+                }
             }
         });
     }
@@ -346,7 +366,7 @@ public final class LeptonHudRenderer {
             }
         }
         String value = Integer.toString(ping);
-        String unit = " ms";
+        String unit = mod.showLabel ? " ms" : "";
         int dotColor = ping < 60 ? COLOR_GOOD : (ping < 150 ? COLOR_WARN : COLOR_BAD);
         int baseW = tr.getWidth(value) + tr.getWidth(unit) + 20;
         int baseH = 18;
@@ -355,7 +375,9 @@ public final class LeptonHudRenderer {
             ctx.fill(ox + 6, oy + 7, ox + 10, oy + 11, dotColor);
             int vx = ox + 14;
             LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(value), vx, oy + 5, LeptonTheme.TEXT_PRIMARY);
-            LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(unit), vx + tr.getWidth(value), oy + 5, LeptonTheme.TEXT_MUTED);
+            if (!unit.isEmpty()) {
+                LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(unit), vx + tr.getWidth(value), oy + 5, LeptonTheme.TEXT_MUTED);
+            }
         });
     }
 
@@ -371,13 +393,16 @@ public final class LeptonHudRenderer {
         pruneClicks(LEFT_CLICKS, now);
         pruneClicks(RIGHT_CLICKS, now);
         String text = LEFT_CLICKS.size() + " | " + RIGHT_CLICKS.size();
-        String suffix = " CPS";
+        String suffix = mod.showLabel ? " CPS" : "";
+        int accentCol = LeptonHudConfig.resolvedAccent(HudModule.CPS, mod);
         int baseW = tr.getWidth(text) + tr.getWidth(suffix) + 14;
         int baseH = 18;
         return drawScaled(ctx, HudModule.CPS, mod, baseW, baseH, sw, sh, (ox, oy) -> {
             drawModuleCard(ctx, ox, oy, baseW, baseH, mod.showBackground, LeptonTheme.HUD_CARD_BG, accent);
-            LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(text), ox + 7, oy + 5, LeptonTheme.TEXT_PRIMARY);
-            LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(suffix), ox + 7 + tr.getWidth(text), oy + 5, LeptonTheme.TEXT_MUTED);
+            LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(text), ox + 7, oy + 5, accentCol == LeptonTheme.ACCENT_CYAN ? LeptonTheme.TEXT_PRIMARY : accentCol);
+            if (!suffix.isEmpty()) {
+                LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(suffix), ox + 7 + tr.getWidth(text), oy + 5, LeptonTheme.TEXT_MUTED);
+            }
         });
     }
 
@@ -419,8 +444,8 @@ public final class LeptonHudRenderer {
 
         int valColX = 18;
         int maxValW = Math.max(tr.getWidth(xVal), Math.max(tr.getWidth(yVal), tr.getWidth(zVal)));
-        int baseW = Math.max(valColX + maxValW, tr.getWidth(meta) + 2) + 14;
-        int baseH = 56;
+        int baseW = (mod.showMeta ? Math.max(valColX + maxValW, tr.getWidth(meta) + 2) : (valColX + maxValW)) + 14;
+        int baseH = mod.showMeta ? 56 : 41;
 
         return drawScaled(ctx, HudModule.COORDINATES, mod, baseW, baseH, sw, sh, (ox, oy) -> {
             drawModuleCard(ctx, ox, oy, baseW, baseH, mod.showBackground, LeptonTheme.HUD_CARD_BG, accent);
@@ -430,8 +455,10 @@ public final class LeptonHudRenderer {
             LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(yVal), ox + valColX, oy + 17, LeptonTheme.TEXT_PRIMARY);
             LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal("Z"), ox + 7, oy + 28, COLOR_Z);
             LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(zVal), ox + valColX, oy + 28, LeptonTheme.TEXT_PRIMARY);
-            ctx.fill(ox + 7, oy + 39, ox + baseW - 7, oy + 40, 0x1AFFFFFF);
-            LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(meta), ox + 7, oy + 43, LeptonTheme.TEXT_MUTED);
+            if (mod.showMeta) {
+                ctx.fill(ox + 7, oy + 39, ox + baseW - 7, oy + 40, 0x1AFFFFFF);
+                LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(meta), ox + 7, oy + 43, LeptonTheme.TEXT_MUTED);
+            }
         });
     }
 
@@ -449,7 +476,10 @@ public final class LeptonHudRenderer {
         int mouseH = 18;
         int spaceH = 13;
         int baseW = keySize * 3 + gap * 2;
-        int baseH = keySize * 2 + gap * 3 + mouseH + spaceH;
+        int baseH = keySize * 2 + gap
+                + (mod.showMouse ? (gap + mouseH) : 0)
+                + (mod.showSpace ? (gap + spaceH) : 0);
+        int activeCol = LeptonHudConfig.resolvedAccent(HudModule.KEYSTROKES, mod);
 
         boolean fwd = mc.options != null && mc.options.forwardKey.isPressed();
         boolean left = mc.options != null && mc.options.leftKey.isPressed();
@@ -460,16 +490,23 @@ public final class LeptonHudRenderer {
         boolean jump = mc.options != null && mc.options.jumpKey.isPressed();
 
         return drawScaled(ctx, HudModule.KEYSTROKES, mod, baseW, baseH, sw, sh, (ox, oy) -> {
-            drawKeycap(ctx, tr, ox + keySize + gap, oy, keySize, keySize, "W", fwd, mod.showBackground, accent);
-            int r2y = oy + keySize + gap;
-            drawKeycap(ctx, tr, ox, r2y, keySize, keySize, "A", left, mod.showBackground, accent);
-            drawKeycap(ctx, tr, ox + keySize + gap, r2y, keySize, keySize, "S", back, mod.showBackground, accent);
-            drawKeycap(ctx, tr, ox + (keySize + gap) * 2, r2y, keySize, keySize, "D", right, mod.showBackground, accent);
-            int r3y = r2y + keySize + gap;
-            int halfW = (baseW - gap) / 2;
-            drawKeycap(ctx, tr, ox, r3y, halfW, mouseH, "LMB", lmb, mod.showBackground, accent);
-            drawKeycap(ctx, tr, ox + halfW + gap, r3y, baseW - halfW - gap, mouseH, "RMB", rmb, mod.showBackground, accent);
-            drawSpaceKey(ctx, ox, r3y + mouseH + gap, baseW, spaceH, jump, mod.showBackground, accent);
+            drawKeycap(ctx, tr, ox + keySize + gap, oy, keySize, keySize, "W", fwd, mod.showBackground, activeCol, accent);
+            int curY = oy + keySize + gap;
+            drawKeycap(ctx, tr, ox, curY, keySize, keySize, "A", left, mod.showBackground, activeCol, accent);
+            drawKeycap(ctx, tr, ox + keySize + gap, curY, keySize, keySize, "S", back, mod.showBackground, activeCol, accent);
+            drawKeycap(ctx, tr, ox + (keySize + gap) * 2, curY, keySize, keySize, "D", right, mod.showBackground, activeCol, accent);
+            curY += keySize;
+            if (mod.showMouse) {
+                curY += gap;
+                int halfW = (baseW - gap) / 2;
+                drawKeycap(ctx, tr, ox, curY, halfW, mouseH, "LMB", lmb, mod.showBackground, activeCol, accent);
+                drawKeycap(ctx, tr, ox + halfW + gap, curY, baseW - halfW - gap, mouseH, "RMB", rmb, mod.showBackground, activeCol, accent);
+                curY += mouseH;
+            }
+            if (mod.showSpace) {
+                curY += gap;
+                drawSpaceKey(ctx, ox, curY, baseW, spaceH, jump, mod.showBackground, activeCol, accent);
+            }
         });
     }
 
@@ -483,11 +520,13 @@ public final class LeptonHudRenderer {
             String label,
             boolean active,
             boolean showBg,
+            int activeCol,
             boolean accent
     ) {
-        int fill = active ? (showBg ? BG_KEY_ACTIVE : 0xB338BDF8) : (showBg ? BG_KEY_IDLE : 0x00000000);
+        int activeFill = ((showBg ? 0xD9 : 0xB3) << 24) | (activeCol & 0x00FFFFFF);
+        int fill = active ? activeFill : (showBg ? BG_KEY_IDLE : 0x00000000);
         int border = active
-                ? LeptonTheme.ACCENT_CYAN
+                ? activeCol
                 : (accent ? LeptonTheme.HUD_ACCENT_BORDER : (showBg ? LeptonTheme.HUD_CARD_BORDER : 0x00000000));
         int fg = active ? FG_KEY_ACTIVE : LeptonTheme.TEXT_PRIMARY;
         if ((fill >>> 24) != 0 || (border >>> 24) != 0) {
@@ -505,11 +544,13 @@ public final class LeptonHudRenderer {
             int h,
             boolean active,
             boolean showBg,
+            int activeCol,
             boolean accent
     ) {
-        int fill = active ? (showBg ? BG_KEY_ACTIVE : 0xB338BDF8) : (showBg ? BG_KEY_IDLE : 0x00000000);
+        int activeFill = ((showBg ? 0xD9 : 0xB3) << 24) | (activeCol & 0x00FFFFFF);
+        int fill = active ? activeFill : (showBg ? BG_KEY_IDLE : 0x00000000);
         int border = active
-                ? LeptonTheme.ACCENT_CYAN
+                ? activeCol
                 : (accent ? LeptonTheme.HUD_ACCENT_BORDER : (showBg ? LeptonTheme.HUD_CARD_BORDER : 0x00000000));
         int barColor = active ? FG_KEY_ACTIVE : (showBg ? LeptonTheme.TEXT_MUTED : LeptonTheme.TEXT_PRIMARY);
         if ((fill >>> 24) != 0 || (border >>> 24) != 0) {
@@ -540,12 +581,14 @@ public final class LeptonHudRenderer {
                 } catch (Throwable ignored) {
                 }
             }
-            try {
-                ItemStack held = mc.player.getMainHandStack();
-                if (held != null && !held.isEmpty()) {
-                    items.add(held);
+            if (mod.showHeldItem) {
+                try {
+                    ItemStack held = mc.player.getMainHandStack();
+                    if (held != null && !held.isEmpty()) {
+                        items.add(held);
+                    }
+                } catch (Throwable ignored) {
                 }
-            } catch (Throwable ignored) {
             }
         }
 
@@ -603,7 +646,7 @@ public final class LeptonHudRenderer {
                     LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(txt), ox + 25, ry + 5, colors.get(i));
                 }
                 float ratio = ratios.get(i);
-                if (ratio >= 0.0f && finalMaxTextW > 0) {
+                if (mod.showDurabilityBar && ratio >= 0.0f && finalMaxTextW > 0) {
                     int barW = Math.max(12, finalMaxTextW);
                     int fillW = Math.max(1, Math.round(barW * ratio));
                     ctx.fill(ox + 25, ry + 15, ox + 25 + barW, ry + 16, 0x26FFFFFF);
