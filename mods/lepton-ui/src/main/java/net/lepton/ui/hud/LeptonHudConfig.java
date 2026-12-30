@@ -45,7 +45,7 @@ public final class LeptonHudConfig {
 
     // Only FPS is enabled by default on fresh configs.
     public ModuleConfig fps = new ModuleConfig(true, 10, 10, DEFAULT_SCALE);
-    public ModuleConfig saturation = new ModuleConfig(false, 10, 34, DEFAULT_SCALE);
+    public ModuleConfig saturation = new ModuleConfig(false, 0, 0, DEFAULT_SCALE);
     public ModuleConfig potionEffects = new ModuleConfig(false, 10, 62, DEFAULT_POTIONS_SCALE);
     public ModuleConfig ping = new ModuleConfig(false, 10, 106, DEFAULT_SCALE);
     public ModuleConfig cps = new ModuleConfig(false, 10, 130, DEFAULT_SCALE);
@@ -131,7 +131,7 @@ public final class LeptonHudConfig {
     /** Restores default positions, `scale = 1.0`, and `FPS`-only enabled defaults. */
     public void resetDefaults() {
         this.fps = new ModuleConfig(true, 10, 10, DEFAULT_SCALE);
-        this.saturation = new ModuleConfig(false, 10, 34, DEFAULT_SCALE);
+        this.saturation = new ModuleConfig(false, 0, 0, DEFAULT_SCALE);
         this.potionEffects = new ModuleConfig(false, 10, 62, DEFAULT_POTIONS_SCALE);
         this.ping = new ModuleConfig(false, 10, 106, DEFAULT_SCALE);
         this.cps = new ModuleConfig(false, 10, 130, DEFAULT_SCALE);
@@ -145,7 +145,7 @@ public final class LeptonHudConfig {
 
     public void ensureDefaults() {
         if (this.fps == null) this.fps = new ModuleConfig(true, 10, 10, DEFAULT_SCALE);
-        if (this.saturation == null) this.saturation = new ModuleConfig(false, 10, 34, DEFAULT_SCALE);
+        if (this.saturation == null) this.saturation = new ModuleConfig(false, 0, 0, DEFAULT_SCALE);
         if (this.potionEffects == null) this.potionEffects = new ModuleConfig(false, 10, 62, DEFAULT_POTIONS_SCALE);
         if (this.ping == null) this.ping = new ModuleConfig(false, 10, 106, DEFAULT_SCALE);
         if (this.cps == null) this.cps = new ModuleConfig(false, 10, 130, DEFAULT_SCALE);

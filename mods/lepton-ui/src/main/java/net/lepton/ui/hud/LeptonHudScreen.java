@@ -215,27 +215,30 @@ public final class LeptonHudScreen extends Screen {
             int swY = ry + (rowH - swH) / 2;
             LeptonTheme.drawPillSwitch(ctx, swX, swY, swW, swH, mcfg.enabled);
 
-            // Tiny BG chip right beside switch (16x11)
-            int bgW = 16;
-            int bgH = 11;
-            int bgX = swX - bgW - 3;
-            int bgY = ry + (rowH - bgH) / 2;
-            boolean bgHover = hit(bgX, bgY, bgW, bgH, mouseX, mouseY);
-            int bgFill = mcfg.showBackground ? 0xFF1A293B : (bgHover ? 0xCC1B2433 : 0xFF0E131B);
-            int bgBorder = bgHover
-                    ? LeptonTheme.ACCENT_CYAN
-                    : (mcfg.showBackground ? 0x7338BDF8 : TILE_BORDER);
-            int bgFg = mcfg.showBackground ? LeptonTheme.TEXT_PRIMARY : LeptonTheme.TEXT_DIM;
-            LeptonTheme.drawModernCard(ctx, bgX, bgY, bgW, bgH, bgFill, bgBorder);
-            LeptonTheme.drawCenteredText(
-                    ctx,
-                    this.textRenderer,
-                    Text.literal("BG"),
-                    bgX + bgW / 2,
-                    bgY + 2,
-                    bgFg,
-                    false
-            );
+            // Tiny BG chip right beside switch (16x11) — omitted for Saturation hunger-bar overlay
+            boolean bgHover = false;
+            if (mod != HudModule.SATURATION) {
+                int bgW = 16;
+                int bgH = 11;
+                int bgX = swX - bgW - 3;
+                int bgY = ry + (rowH - bgH) / 2;
+                bgHover = hit(bgX, bgY, bgW, bgH, mouseX, mouseY);
+                int bgFill = mcfg.showBackground ? 0xFF1A293B : (bgHover ? 0xCC1B2433 : 0xFF0E131B);
+                int bgBorder = bgHover
+                        ? LeptonTheme.ACCENT_CYAN
+                        : (mcfg.showBackground ? 0x7338BDF8 : TILE_BORDER);
+                int bgFg = mcfg.showBackground ? LeptonTheme.TEXT_PRIMARY : LeptonTheme.TEXT_DIM;
+                LeptonTheme.drawModernCard(ctx, bgX, bgY, bgW, bgH, bgFill, bgBorder);
+                LeptonTheme.drawCenteredText(
+                        ctx,
+                        this.textRenderer,
+                        Text.literal("BG"),
+                        bgX + bgW / 2,
+                        bgY + 2,
+                        bgFg,
+                        false
+                );
+            }
 
             if (leftPressed && hovered) {
                 if (bgHover) {

@@ -8,6 +8,7 @@ import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.network.PlayerListEntry;
 import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.effect.StatusEffectInstance;
 import net.minecraft.item.ItemStack;
 import net.minecraft.text.Text;
@@ -36,7 +37,9 @@ public final class LeptonHudRenderer {
     private static final int COLOR_GOOD = 0xFF4ADE80;
     private static final int COLOR_WARN = 0xFFFBBF24;
     private static final int COLOR_BAD = 0xFFF87171;
-    private static final int COLOR_SAT = 0xFFFBBF24;
+    private static final int COLOR_SAT_FULL = 0xFFFACC15;   // #facc15
+    private static final int COLOR_SAT_HALF = 0xFFEAB308;   // #eab308
+    private static final int COLOR_SAT_TINT = 0x26FACC15;   // subtle ~15% gold sheen
 
     // Keystroke colors
     private static final int BG_KEY_IDLE = 0x990C1018;
@@ -126,7 +129,7 @@ public final class LeptonHudRenderer {
             allBounds.add(renderFps(ctx, mc, tr, cfg.fps, sw, sh, interactive && highlighted == HudModule.FPS));
         }
         if (cfg.saturation.enabled) {
-            allBounds.add(renderSaturation(ctx, mc, tr, cfg.saturation, sw, sh, interactive && highlighted == HudModule.SATURATION));
+            renderSaturationOverlay(ctx, mc, sw, sh);
         }
         if (cfg.potionEffects.enabled) {
             allBounds.add(renderPotionEffects(ctx, mc, tr, cfg.potionEffects, sw, sh, interactive, interactive && highlighted == HudModule.POTION_EFFECTS));
@@ -171,49 +174,59 @@ public final class LeptonHudRenderer {
         });
     }
 
-    private static Bounds renderSaturation(
+    /**
+     * Renders an AppleSkin/Lunar-style golden saturation outline directly over Minecraft's
+     * vanilla hunger bar (`right = sw / 2 + 91`, `y = sh - 39`, 10 drumsticks × 8px step).
+     * Hidden in Creative/Spectator or when riding a living mount that replaces the hunger bar.
+     */
+    private static void renderSaturationOverlay(
             DrawContext ctx,
             MinecraftClient mc,
-            TextRenderer tr,
-            ModuleConfig mod,
             int sw,
-            int sh,
-            boolean accent
+            int sh
     ) {
-        float sat = 20.0f;
-        int food = 20;
-        if (mc.player != null) {
-            try {
-                sat = Math.max(0.0f, Math.min(20.0f, mc.player.getHungerManager().getSaturationLevel()));
-                food = Math.max(0, Math.min(20, mc.player.getHungerManager().getFoodLevel()));
-            } catch (Throwable ignored) {
-            }
+        if (mc.player == null) {
+            return;
         }
-        String label = String.format(Locale.ROOT, "SAT %.1f", sat);
-        String foodStr = food + "/20";
-        int baseW = Math.max(76, tr.getWidth(label) + tr.getWidth(foodStr) + 22);
-        int baseH = 24;
-        final float finalSat = sat;
-        return drawScaled(ctx, HudModule.SATURATION, mod, baseW, baseH, sw, sh, (ox, oy) -> {
-            drawModuleCard(ctx, ox, oy, baseW, baseH, mod.showBackground, LeptonTheme.HUD_CARD_BG, accent);
-            LeptonTheme.drawTextWithShadow(ctx, tr, Text.literal(label), ox + 7, oy + 5, COLOR_SAT);
-            LeptonTheme.drawTextWithShadow(
-                    ctx,
-                    tr,
-                    Text.literal(foodStr),
-                    ox + baseW - 7 - tr.getWidth(foodStr),
-                    oy + 5,
-                    LeptonTheme.TEXT_MUTED
-            );
-            int barX = ox + 7;
-            int barY = oy + 17;
-            int barW = baseW - 14;
-            int fillW = Math.round(barW * (finalSat / 20.0f));
-            ctx.fill(barX, barY, barX + barW, barY + 2, 0x26FFFFFF);
-            if (fillW > 0) {
-                ctx.fill(barX, barY, barX + fillW, barY + 2, COLOR_SAT);
+        try {
+            if (mc.player.isCreative() || mc.player.isSpectator()) {
+                return;
             }
-        });
+            if (mc.player.getVehicle() instanceof LivingEntity) {
+                return;
+            }
+            float sat = Math.max(0.0f, Math.min(20.0f, mc.player.getHungerManager().getSaturationLevel()));
+            if (sat <= 0.01f) {
+                return;
+            }
+
+            int right = sw / 2 + 91;
+            int y = sh - 39;
+            for (int i = 0; i < 10; i++) {
+                float rem = sat - i * 2.0f;
+                if (rem <= 0.01f) {
+                    break;
+                }
+                int x = right - i * 8 - 9;
+                if (rem >= 1.99f) {
+                    // Full 9x9 crisp golden outline + subtle translucent gold tint.
+                    ctx.fill(x + 1, y + 1, x + 8, y + 8, COLOR_SAT_TINT);
+                    ctx.fill(x + 1, y, x + 8, y + 1, COLOR_SAT_FULL);
+                    ctx.fill(x + 1, y + 8, x + 8, y + 9, COLOR_SAT_FULL);
+                    ctx.fill(x, y + 1, x + 1, y + 8, COLOR_SAT_FULL);
+                    ctx.fill(x + 8, y + 1, x + 9, y + 8, COLOR_SAT_FULL);
+                } else {
+                    // Partial drumstick aligned to the right half (matching vanilla half drumsticks).
+                    int left = rem >= 1.0f ? (x + 4) : (x + 5);
+                    ctx.fill(left + 1, y + 1, x + 8, y + 8, COLOR_SAT_TINT);
+                    ctx.fill(left + 1, y, x + 8, y + 1, COLOR_SAT_HALF);
+                    ctx.fill(left + 1, y + 8, x + 8, y + 9, COLOR_SAT_HALF);
+                    ctx.fill(left, y + 1, left + 1, y + 8, COLOR_SAT_HALF);
+                    ctx.fill(x + 8, y + 1, x + 9, y + 8, COLOR_SAT_HALF);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static Bounds renderPotionEffects(
