@@ -8,9 +8,9 @@ use sysinfo::System;
 
 use crate::mojang::{evaluate_rules, ArgumentItem, ArgumentValue, MojangArguments};
 
-/// Default max heap (MB) tuned for lightweight play with headroom for modern Fabric.
+/// Default max heap (MB) tuned for sensible modern Fabric play (2 GB).
 /// Users can freely adjust allocation from 512–16384 MB (no hard cap).
-pub const SAFE_LOW_RAM_MAX_HEAP_MB: u64 = 1536;
+pub const SAFE_LOW_RAM_MAX_HEAP_MB: u64 = 2048;
 pub const SAFE_LOW_RAM_MIN_HEAP_MB: u64 = 256;
 
 /// UI RAM slider bounds and increment step (MB).
@@ -33,7 +33,7 @@ pub fn detect_system_memory() -> SystemMemoryInfo {
     }
 }
 
-/// Calculates a balanced default `(min_heap_mb, max_heap_mb)` defaulting to `1536 MB` (1.5 GB)
+/// Calculates a balanced default `(min_heap_mb, max_heap_mb)` defaulting to `2048 MB` (2 GB)
 /// on systems with `>= 4 GB` RAM, scaling down in 256 MB steps on very low-RAM machines.
 pub fn recommended_heap_mb(total_ram_mb: u64) -> (u64, u64) {
     let half_mb = ((total_ram_mb as f64) * 0.5).floor() as u64;
@@ -534,13 +534,13 @@ mod tests {
     }
 
     #[test]
-    fn safe_defaults_select_low_ram_g1_at_1536_mb() {
+    fn safe_defaults_select_zgc_at_2048_mb_on_java_21() {
         let dz = DangerZoneConfig::default();
         let settings = build_jvm_settings(&dz, 21, 8192).unwrap();
-        assert_eq!(settings.max_heap_mb, 1536);
-        assert_eq!(settings.min_heap_mb, 768);
-        assert_eq!(settings.gc_profile, GcProfile::LowRamG1);
-        assert!(settings.args.iter().any(|a| a == "-XX:+UseG1GC"));
+        assert_eq!(settings.max_heap_mb, 2048);
+        assert_eq!(settings.min_heap_mb, 1024);
+        assert_eq!(settings.gc_profile, GcProfile::Zgc);
+        assert!(settings.args.iter().any(|a| a == "-XX:+UseZGC"));
         assert_eq!(recommended_heap_mb(2048), (512, 1024));
     }
 
@@ -599,12 +599,12 @@ mod tests {
 
         // Reset restores defaults and clears both slider and overrides.
         let (rec_min, rec_max) = reset_global_ram_to_default(&mut cfg, 16384);
-        assert_eq!((rec_min, rec_max), (768, 1536));
+        assert_eq!((rec_min, rec_max), (1024, 2048));
         assert_eq!(cfg.global_ram_mb, None);
         assert_eq!(cfg.danger_zone.max_heap_mb_override, None);
         assert_eq!(cfg.danger_zone.min_heap_mb_override, None);
         let eff_def = resolve_effective_heap(cfg.global_ram_mb, None, &cfg.danger_zone, 16384);
-        assert_eq!(eff_def.max_mb, 1536);
+        assert_eq!(eff_def.max_mb, 2048);
         assert_eq!(eff_def.source, HeapSource::Default);
     }
 

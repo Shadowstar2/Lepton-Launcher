@@ -341,6 +341,7 @@ impl LeptonApp {
             .expect("Failed to construct HTTP client");
 
         let paths = LeptonPaths::discover().expect("Failed to discover OS application directories");
+        let migration = paths.migrate_legacy_local_data();
         let _ = paths.ensure_dirs();
         let config = load_config(&paths);
         let mut instances = list_instances(&paths).unwrap_or_default();
@@ -512,9 +513,18 @@ impl LeptonApp {
             launch_task: None,
             launch_progress: None,
             launch_error: None,
-            status_line: format!(
-                "Ready · Budget < {TOTAL_MEMORY_BUDGET_MB} MB total · Daemon < {DAEMON_MEMORY_BUDGET_MB} MB RSS"
-            ),
+            status_line: if let Some(warn) = migration.warning {
+                warn
+            } else if migration.copied_files > 0 {
+                format!(
+                    "Migrated {} file(s) from Local AppData to Roaming AppData.",
+                    migration.copied_files
+                )
+            } else {
+                format!(
+                    "Ready · Budget < {TOTAL_MEMORY_BUDGET_MB} MB total · Daemon < {DAEMON_MEMORY_BUDGET_MB} MB RSS"
+                )
+            },
             allowlist_notice: None,
             auth_error: None,
             auth_status: None,
@@ -5063,7 +5073,7 @@ impl LeptonApp {
                 .color(theme::TEXT_BRIGHT),
         );
 
-        // Global RAM Slider (1536 MB default, no hard 1024 MB cap) — full width
+        // Global RAM Slider (2048 MB default, no hard 1024 MB cap) — full width
         theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             let (_, rec_max) = recommended_heap_mb(self.system_mem.total_mb);
@@ -5094,7 +5104,7 @@ impl LeptonApp {
 
             ui.label(
                 RichText::new(
-                    "Defaults to 1536 MB (1.5 GB) with 1024 MB easily selectable. Slide freely up to 16 GB for heavy modpacks or shaders (no hard cap).",
+                    "Defaults to 2048 MB (2 GB) and scales down on low-RAM PCs. Slide freely up to 16 GB for heavy modpacks or shaders (no hard cap).",
                 )
                 .size(12.0)
                 .color(theme::TEXT_MUTED),
@@ -5186,7 +5196,7 @@ impl LeptonApp {
 
                     ui.label(RichText::new("Recommended Heap").color(theme::TEXT_MUTED));
                     ui.label(format!(
-                        "-Xms{rec_min}M -Xmx{rec_max}M (1.5 GB default; no hard cap)"
+                        "-Xms{rec_min}M -Xmx{rec_max}M (2 GB default; no hard cap)"
                     ));
                     ui.end_row();
 
