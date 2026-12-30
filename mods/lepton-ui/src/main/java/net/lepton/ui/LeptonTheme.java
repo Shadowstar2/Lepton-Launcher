@@ -76,7 +76,7 @@ public final class LeptonTheme {
 
     private LeptonTheme() {}
 
-    /** Draws a crisp rounded box with 1px border (no texture allocations). */
+    /** Draws a crisp flat box with a clean 1px border (no chunky stair-step corners). */
     public static void drawRoundedBox(
             DrawContext ctx,
             int x,
@@ -86,32 +86,28 @@ public final class LeptonTheme {
             int fillColor,
             int borderColor
     ) {
+        if (width <= 0 || height <= 0) {
+            return;
+        }
         int x2 = x + width;
         int y2 = y + height;
 
-        // Fill body trimming 1px from all four corners for crisp rounded feel.
-        ctx.fill(x + 2, y, x2 - 2, y2, fillColor);
-        ctx.fill(x + 1, y + 1, x + 2, y2 - 1, fillColor);
-        ctx.fill(x2 - 2, y + 1, x2 - 1, y2 - 1, fillColor);
-        ctx.fill(x, y + 2, x + 1, y2 - 2, fillColor);
-        ctx.fill(x2 - 1, y + 2, x2, y2 - 2, fillColor);
-
-        // 1px outer border.
-        ctx.fill(x + 2, y, x2 - 2, y + 1, borderColor);
-        ctx.fill(x + 2, y2 - 1, x2 - 2, y2, borderColor);
-        ctx.fill(x, y + 2, x + 1, y2 - 2, borderColor);
-        ctx.fill(x2 - 1, y + 2, x2, y2 - 2, borderColor);
-
-        // Corner bevel pixels.
-        ctx.fill(x + 1, y + 1, x + 2, y + 2, borderColor);
-        ctx.fill(x2 - 2, y + 1, x2 - 1, y + 2, borderColor);
-        ctx.fill(x + 1, y2 - 2, x + 2, y2 - 1, borderColor);
-        ctx.fill(x2 - 2, y2 - 2, x2 - 1, y2 - 1, borderColor);
+        if ((fillColor >>> 24) != 0) {
+            ctx.fill(x, y, x2, y2, fillColor);
+        }
+        if ((borderColor >>> 24) == 0 || width < 2 || height < 2) {
+            return;
+        }
+        ctx.fill(x, y, x2, y + 1, borderColor);
+        ctx.fill(x, y2 - 1, x2, y2, borderColor);
+        ctx.fill(x, y + 1, x + 1, y2 - 1, borderColor);
+        ctx.fill(x2 - 1, y + 1, x2, y2 - 1, borderColor);
     }
 
     /**
-     * Draws a sleek modern translucent card with softer 4px rounded corners and a subtle
-     * hairline 1px outer border (zero texture allocations).
+     * Draws a clean, modern translucent card with a crisp 1px outer border.
+     * Small widgets ({@code < 20px}) render as razor-sharp boxes; larger cards use
+     * a subtle 1px anti-aliased corner bevel so edges look smooth instead of pixelated.
      */
     public static void drawModernCard(
             DrawContext ctx,
@@ -122,46 +118,50 @@ public final class LeptonTheme {
             int fillColor,
             int borderColor
     ) {
-        if (width < 6 || height < 6) {
-            if ((fillColor >>> 24) != 0) {
-                ctx.fill(x, y, x + width, y + height, fillColor);
-            }
+        if (width <= 0 || height <= 0) {
             return;
         }
+        boolean hasFill = (fillColor >>> 24) != 0;
+        boolean hasBorder = (borderColor >>> 24) != 0;
+        if (!hasFill && !hasBorder) {
+            return;
+        }
+        if (width < 20 || height < 20) {
+            drawRoundedBox(ctx, x, y, width, height, fillColor, borderColor);
+            return;
+        }
+
         int x2 = x + width;
         int y2 = y + height;
 
-        // Soft interior fill (3px corner trim for clean ~4px rounded silhouette).
-        if ((fillColor >>> 24) != 0) {
-            ctx.fill(x + 3, y, x2 - 3, y2, fillColor);
-            ctx.fill(x + 2, y + 1, x + 3, y2 - 1, fillColor);
-            ctx.fill(x2 - 3, y + 1, x2 - 2, y2 - 1, fillColor);
-            ctx.fill(x + 1, y + 2, x + 2, y2 - 2, fillColor);
-            ctx.fill(x2 - 2, y + 2, x2 - 1, y2 - 2, fillColor);
-            ctx.fill(x, y + 3, x + 1, y2 - 3, fillColor);
-            ctx.fill(x2 - 1, y + 3, x2, y2 - 3, fillColor);
+        // Clean interior fill trimming only 1px from outer corners.
+        if (hasFill) {
+            ctx.fill(x + 1, y, x2 - 1, y2, fillColor);
+            ctx.fill(x, y + 1, x + 1, y2 - 1, fillColor);
+            ctx.fill(x2 - 1, y + 1, x2, y2 - 1, fillColor);
         }
 
-        // Skip border draws when fully transparent.
-        if ((borderColor >>> 24) == 0) {
+        if (!hasBorder) {
             return;
         }
 
-        // Straight 1px hairline edges.
-        ctx.fill(x + 3, y, x2 - 3, y + 1, borderColor);
-        ctx.fill(x + 3, y2 - 1, x2 - 3, y2, borderColor);
-        ctx.fill(x, y + 3, x + 1, y2 - 3, borderColor);
-        ctx.fill(x2 - 1, y + 3, x2, y2 - 3, borderColor);
+        // Crisp straight 1px outer edges.
+        ctx.fill(x + 1, y, x2 - 1, y + 1, borderColor);
+        ctx.fill(x + 1, y2 - 1, x2 - 1, y2, borderColor);
+        ctx.fill(x, y + 1, x + 1, y2 - 1, borderColor);
+        ctx.fill(x2 - 1, y + 1, x2, y2 - 1, borderColor);
 
-        // Smooth 2-step corner pixels.
-        ctx.fill(x + 2, y + 1, x + 3, y + 2, borderColor);
-        ctx.fill(x + 1, y + 2, x + 2, y + 3, borderColor);
-        ctx.fill(x2 - 3, y + 1, x2 - 2, y + 2, borderColor);
-        ctx.fill(x2 - 2, y + 2, x2 - 1, y + 3, borderColor);
-        ctx.fill(x + 1, y2 - 3, x + 2, y2 - 2, borderColor);
-        ctx.fill(x + 2, y2 - 2, x + 3, y2 - 1, borderColor);
-        ctx.fill(x2 - 2, y2 - 3, x2 - 1, y2 - 2, borderColor);
-        ctx.fill(x2 - 3, y2 - 2, x2 - 2, y2 - 1, borderColor);
+        // Subtle anti-aliased corner pixel (soft 40% border alpha) for smooth non-stair-stepped corners.
+        int aaBorder = scaleAlpha(borderColor, 0.40f);
+        ctx.fill(x, y, x + 1, y + 1, aaBorder);
+        ctx.fill(x2 - 1, y, x2, y + 1, aaBorder);
+        ctx.fill(x, y2 - 1, x + 1, y2, aaBorder);
+        ctx.fill(x2 - 1, y2 - 1, x2, y2, aaBorder);
+    }
+
+    private static int scaleAlpha(int argb, float factor) {
+        int a = Math.round(((argb >>> 24) & 0xFF) * factor);
+        return (Math.max(0, Math.min(255, a)) << 24) | (argb & 0x00FFFFFF);
     }
 
     /**
@@ -443,11 +443,11 @@ public final class LeptonTheme {
                 && p[5] == boolean.class;
     }
 
-    /** Draws a sleek compact pill toggle switch (18x9 px) matching modern PvP clients. */
+    /** Draws a crisp flat modern toggle switch (18x9 px) with zero pixel-circle edges. */
     public static void drawPillSwitch(DrawContext ctx, int x, int y, int w, int h, boolean enabled) {
         int trackFill = enabled ? 0xFF0284C7 : 0xFF1E2533;
         int trackBorder = enabled ? 0xFF38BDF8 : 0x26FFFFFF;
-        drawModernCard(ctx, x, y, w, h, trackFill, trackBorder);
+        drawRoundedBox(ctx, x, y, w, h, trackFill, trackBorder);
         int knobSize = Math.max(5, h - 4);
         int knobX = enabled ? (x + w - knobSize - 2) : (x + 2);
         int knobY = y + (h - knobSize) / 2;

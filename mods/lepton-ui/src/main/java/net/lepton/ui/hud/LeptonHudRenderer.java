@@ -209,18 +209,18 @@ public final class LeptonHudRenderer {
                 }
                 int x = right - i * 8 - 9;
                 if (rem >= 1.99f) {
-                    // Full 9x9 crisp golden outline + subtle translucent gold tint.
+                    // Crisp razor-sharp 9x9 golden box frame + subtle translucent gold tint.
                     ctx.fill(x + 1, y + 1, x + 8, y + 8, COLOR_SAT_TINT);
-                    ctx.fill(x + 1, y, x + 8, y + 1, COLOR_SAT_FULL);
-                    ctx.fill(x + 1, y + 8, x + 8, y + 9, COLOR_SAT_FULL);
+                    ctx.fill(x, y, x + 9, y + 1, COLOR_SAT_FULL);
+                    ctx.fill(x, y + 8, x + 9, y + 9, COLOR_SAT_FULL);
                     ctx.fill(x, y + 1, x + 1, y + 8, COLOR_SAT_FULL);
                     ctx.fill(x + 8, y + 1, x + 9, y + 8, COLOR_SAT_FULL);
                 } else {
-                    // Partial drumstick aligned to the right half (matching vanilla half drumsticks).
+                    // Crisp right-half amber box frame (matching vanilla half drumsticks).
                     int left = rem >= 1.0f ? (x + 4) : (x + 5);
                     ctx.fill(left + 1, y + 1, x + 8, y + 8, COLOR_SAT_TINT);
-                    ctx.fill(left + 1, y, x + 8, y + 1, COLOR_SAT_HALF);
-                    ctx.fill(left + 1, y + 8, x + 8, y + 9, COLOR_SAT_HALF);
+                    ctx.fill(left, y, x + 9, y + 1, COLOR_SAT_HALF);
+                    ctx.fill(left, y + 8, x + 9, y + 9, COLOR_SAT_HALF);
                     ctx.fill(left, y + 1, left + 1, y + 8, COLOR_SAT_HALF);
                     ctx.fill(x + 8, y + 1, x + 9, y + 8, COLOR_SAT_HALF);
                 }

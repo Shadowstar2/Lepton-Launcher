@@ -473,12 +473,14 @@ public final class LeptonHudScreen extends Screen {
             ctx.fill(trackX + 1, trackY + 1, trackX + Math.min(trackW - 1, Math.max(2, fillW)), trackY + trackH - 1, activeFill);
         }
 
-        int knobSize = (this.draggingTabSlider || sliderHit) ? 8 : 7;
-        int knobX = trackX + fillW - knobSize / 2;
-        int knobY = trackY + trackH / 2 - knobSize / 2;
+        // Sleek crisp vertical slider thumb (no pixel-circle knob).
+        int knobW = (this.draggingTabSlider || sliderHit) ? 5 : 4;
+        int knobH = (this.draggingTabSlider || sliderHit) ? 10 : 8;
+        int knobX = trackX + fillW - knobW / 2;
+        int knobY = trackY + trackH / 2 - knobH / 2;
         int knobFill = (this.draggingTabSlider || sliderHit) ? 0xFFFFFFFF : (isAuto ? 0xFF94A3B8 : 0xFFE2E8F0);
         int knobBorder = (this.draggingTabSlider || sliderHit) ? LeptonTheme.ACCENT_CYAN : 0xFF0B111B;
-        LeptonTheme.drawRoundedBox(ctx, knobX, knobY, knobSize, knobSize, knobFill, knobBorder);
+        LeptonTheme.drawRoundedBox(ctx, knobX, knobY, knobW, knobH, knobFill, knobBorder);
     }
 
     private boolean drawFooterButton(
