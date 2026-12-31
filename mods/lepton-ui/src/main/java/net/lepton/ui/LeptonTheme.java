@@ -4,6 +4,8 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.sound.PositionedSoundInstance;
+import net.minecraft.sound.SoundEvents;
 import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
 
@@ -63,6 +65,11 @@ public final class LeptonTheme {
     private static volatile boolean drawTexResolved = false;
     private static volatile Method drawTexMethod = null;
     private static volatile Object drawTexLayerArg = null;
+
+    // Cached cross-version SoundManager.play(SoundInstance) helper
+    // (returns void on 1.21.4 vs SoundSystem.PlayResult on 1.21.11+).
+    private static volatile boolean playSoundResolved = false;
+    private static volatile Method playSoundMethod = null;
 
     // Cached cross-version DrawContext.getMatrices() scaling helpers
     // (MatrixStack on 1.21.4–1.21.5 vs org.joml.Matrix3x2fStack on 1.21.6+/1.21.11+).
@@ -465,6 +472,64 @@ public final class LeptonTheme {
         ctx.fill(cx, cy + 3, cx + 1, cy + 4, color);
         ctx.fill(cx - 3, cy, cx - 2, cy + 1, color);
         ctx.fill(cx + 3, cy, cx + 4, cy + 1, color);
+    }
+
+    /**
+     * Plays the vanilla UI button click sound using return-type-agnostic reflection
+     * for {@code SoundManager.play(SoundInstance)} ({@code method_4873}), which changed
+     * return type from {@code void} (1.21.4) to {@code SoundSystem.PlayResult} (1.21.11+).
+     */
+    public static void playButtonClick(MinecraftClient mc) {
+        if (mc == null) {
+            return;
+        }
+        try {
+            Object soundManager = mc.getSoundManager();
+            if (soundManager == null) {
+                return;
+            }
+            Object sound = PositionedSoundInstance.master(SoundEvents.UI_BUTTON_CLICK, 1.0f);
+            if (!playSoundResolved) {
+                resolvePlaySoundMethod(soundManager.getClass(), sound.getClass());
+            }
+            Method m = playSoundMethod;
+            if (m != null) {
+                m.invoke(soundManager, sound);
+            }
+        } catch (Throwable ignored) {
+            // Never block a button action if sound internals fail.
+        }
+    }
+
+    private static synchronized void resolvePlaySoundMethod(Class<?> soundManagerClass, Class<?> soundClass) {
+        if (playSoundResolved) {
+            return;
+        }
+        playSoundResolved = true;
+
+        Set<String> candidateNames = new HashSet<>();
+        candidateNames.add("method_4873");
+        candidateNames.add("play");
+        try {
+            var resolver = FabricLoader.getInstance().getMappingResolver();
+            candidateNames.add(resolver.mapMethodName(
+                    "intermediary",
+                    "net.minecraft.class_1144",
+                    "method_4873",
+                    "(Lnet/minecraft/class_1113;)V"
+            ));
+        } catch (Throwable ignored) {
+        }
+
+        // Match by candidate name + single assignable parameter (ignoring return type completely).
+        for (Method m : soundManagerClass.getMethods()) {
+            if (m.getParameterCount() == 1
+                    && candidateNames.contains(m.getName())
+                    && m.getParameterTypes()[0].isAssignableFrom(soundClass)) {
+                playSoundMethod = m;
+                return;
+            }
+        }
     }
 
     /**

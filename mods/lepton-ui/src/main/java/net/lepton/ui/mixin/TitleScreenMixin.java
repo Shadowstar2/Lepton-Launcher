@@ -305,6 +305,7 @@ public abstract class TitleScreenMixin extends Screen {
     private void lepton$handleClick(int mouseX, int mouseY) {
         for (LeptonButton button : this.lepton$buttons) {
             if (button.enabled && button.contains(mouseX, mouseY)) {
+                LeptonTheme.playButtonClick(MinecraftClient.getInstance());
                 try {
                     button.onClick.run();
                 } catch (Throwable ignored) {
