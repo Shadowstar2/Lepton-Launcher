@@ -30,13 +30,13 @@ jobs:
             target: aarch64-apple-darwin
             ext: tar.gz
           - label: macos-x64
-            os: macos-13
+            os: macos-latest
             target: x86_64-apple-darwin
             ext: tar.gz
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Linux GUI dependencies
         if: runner.os == 'Linux'
@@ -88,7 +88,7 @@ jobs:
             lepton-daemon
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: lepton-launcher-${{ matrix.label }}
           path: dist/*
@@ -102,7 +102,7 @@ jobs:
 
     steps:
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: dist
           merge-multiple: true
@@ -114,7 +114,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           generate_release_notes: true
